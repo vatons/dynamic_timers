@@ -1,14 +1,14 @@
 {
     "domain": "dynamic_timers",
     "name": "Dynamic Timer System",
-    "version": "1.0.0",
     "codeowners": ["@vatons"],
-    "config_flow": false,
-    "integration_type": "system",
+    "config_flow": true,
+    "dependencies": [],
+    "documentation": "https://github.com/vatons/dynamic_timers",
+    "integration_type": "service",
     "iot_class": "calculated",
     "issue_tracker": "https://github.com/vatons/dynamic_timers/issues",
-    "documentation": "https://github.com/vatons/dynamic_timers/README.md",
     "requirements": [],
-    "dependencies": [],
-    "after_dependencies": ["persistent_notification"]
+    "single_config_entry": true,
+    "version": "2.0.0"
 }

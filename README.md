@@ -5,12 +5,14 @@ A Home Assistant custom integration that creates fully programmable, persistent 
 ## Features
 
 - **Dynamic Timer Creation**: Create timers programmatically via service calls (no YAML configuration needed)
+- **Exact Scheduling**: Each timer fires at its precise expiry moment — no polling
 - **Persistent Storage**: Timers survive Home Assistant restarts with configurable behavior
 - **Action Execution**: Execute actions when timers expire (fire events or call services)
+- **Lifecycle Events**: `dynamic_timers.created`, `.expired`, and `.cancelled` events for automations
 - **Timer Management**: Pause, resume, cancel, and extend timers on the fly
 - **Group Operations**: Organize timers into groups for batch control
 - **Template Support**: Use Home Assistant templates in action data
-- **Real-time Monitoring**: Sensor entity shows all active timers with remaining times
+- **Real-time Monitoring**: Sensor entity shows all active timers with expiry times
 
 ## Installation
 
@@ -30,13 +32,11 @@ A Home Assistant custom integration that creates fully programmable, persistent 
 
 ## Configuration
 
-Add to your `configuration.yaml`:
+1. Go to **Settings → Devices & Services**
+2. Click **Add Integration** and search for **Dynamic Timer System**
+3. Click to add it — no configuration needed
 
-```yaml
-dynamic_timers:
-```
-
-That's it! No further configuration needed.
+> **Upgrading from v1?** The old `dynamic_timers:` YAML configuration is deprecated. It is imported automatically on the first restart; a repair issue will remind you to remove the YAML line. Existing stored timers are migrated automatically.
 
 ## Usage
 
@@ -58,10 +58,24 @@ Create a new timer that executes actions when it expires.
 | Parameter | Required | Description | Example |
 |-----------|----------|-------------|---------|
 | `name` | No | Unique timer name (auto-generated if omitted) | `living_room_light` |
-| `duration` | Yes | Duration in seconds | `300` |
+| `duration` | Yes | Duration in seconds (minimum 1) | `300` |
 | `actions` | Yes | List of actions to execute on expiry (can be a single dict or list) | See examples below |
 | `restart_behavior` | No | What to do on HA restart: `resume`, `skip`, or `execute` (default: `resume`) | `resume` |
 | `groups` | No | List of group names for batch operations | `["lights", "safety"]` |
+
+The service optionally returns the timer name as response data — useful when the name is auto-generated:
+
+```yaml
+- action: dynamic_timers.create
+  data:
+    duration: 300
+    actions:
+      - action: light.turn_off
+        target:
+          entity_id: light.living_room
+  response_variable: timer
+# timer.name now holds the generated timer name
+```
 
 **Example - Single action (simplified format):**
 
@@ -193,7 +207,7 @@ data:
 
 #### `dynamic_timers.cancel`
 
-Cancel a timer or all timers in a group. Actions will not be executed.
+Cancel a timer or all timers in a group. Actions will not be executed. Cancelling a timer that does not exist is **not** an error, so automations can safely cancel-and-recreate.
 
 ```yaml
 # Cancel a single timer
@@ -229,6 +243,33 @@ service: dynamic_timers.extend
 data:
   group: lights
   add_duration: 600
+```
+
+### Error handling
+
+`pause`, `resume`, and `extend` raise a validation error (visible in automation traces and the UI) if the named timer doesn't exist, and `extend` errors if the timer is paused — so typos surface instead of silently doing nothing. `cancel` is intentionally idempotent. Group operations skip members that aren't in a compatible state.
+
+## Events
+
+The integration fires these events on the Home Assistant event bus, so you can trigger automations on any timer's lifecycle without embedding actions in the timer itself:
+
+| Event | When | Data |
+|-------|------|------|
+| `dynamic_timers.created` | A timer is created | `name`, `expiry`, `groups` |
+| `dynamic_timers.expired` | A timer reaches its expiry | `name`, `groups` |
+| `dynamic_timers.cancelled` | A timer is cancelled | `name`, `groups` |
+
+```yaml
+automation:
+  - alias: "Log expired timers"
+    trigger:
+      - platform: event
+        event_type: dynamic_timers.expired
+    action:
+      - service: logbook.log
+        data:
+          name: Dynamic Timers
+          message: "Timer {{ trigger.event.data.name }} expired"
 ```
 
 ## Use Cases
@@ -379,15 +420,21 @@ content: |
 Each timer in the `sensor.dynamic_timers` attributes includes:
 - `name` - Timer identifier
 - `state` - Current state (`active` or `paused`)
-- `expiry` - ISO timestamp when timer expires (for active timers)
+- `expiry` - ISO timestamp in UTC when timer expires (for active timers)
 - `paused_duration` - Seconds remaining (for paused timers)
+- `duration` - The originally requested duration in seconds
+- `created_at` - ISO timestamp in UTC when the timer was created
 - `groups` - List of groups this timer belongs to
 - `restart_behavior` - What happens on restart (`resume`, `skip`, or `execute`)
 - `actions` - Full list of actions that will be executed
 
+> The `timers` attribute is excluded from recorder history to keep the database small; it is always available on the live state.
+
 ## Restart Behavior
 
-Timers use **absolute timestamps** instead of countdowns, so they automatically continue after Home Assistant restarts. The `restart_behavior` setting controls what happens to timers:
+Timers use **absolute timestamps** (stored in UTC) instead of countdowns, so they automatically continue after Home Assistant restarts and are unaffected by daylight-saving changes. Restart handling — including executing any expired or `execute`-behavior timers — waits until Home Assistant has **fully started**, so actions always reach integrations that are still loading during startup. The `binary_sensor.dynamic_timers_ready` entity turns `on` once this is complete.
+
+The `restart_behavior` setting controls what happens to timers:
 
 - **`resume`** (default): Active timers continue running. If a timer expired while HA was down, its actions are executed immediately on restart.
 - **`skip`**: Active timers continue running. If a timer expired while HA was down, it is discarded without executing actions.

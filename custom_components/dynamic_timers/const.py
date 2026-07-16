@@ -4,6 +4,11 @@ DOMAIN = "dynamic_timers"
 STORAGE_KEY = "dynamic_timers.timers"
 STORAGE_VERSION = 1
 
+# Delay (seconds) before persisting timer changes to disk. Writes are
+# debounced so bursts of changes result in a single write; a final write
+# always happens at shutdown.
+SAVE_DELAY = 1.0
+
 # Timer states
 STATE_ACTIVE = "active"
 STATE_PAUSED = "paused"
@@ -17,5 +22,10 @@ RESTART_EXECUTE = "execute"  # Always execute immediately
 ACTION_EVENT = "event"
 ACTION_SERVICE = "service"
 
-# Update interval for checking timers (seconds)
-CHECK_INTERVAL = 1
+# Dispatcher signal fired whenever any timer changes
+SIGNAL_TIMERS_UPDATED = f"{DOMAIN}_updated"
+
+# Public lifecycle events fired on the event bus
+EVENT_TIMER_CREATED = f"{DOMAIN}.created"
+EVENT_TIMER_EXPIRED = f"{DOMAIN}.expired"
+EVENT_TIMER_CANCELLED = f"{DOMAIN}.cancelled"

@@ -1,0 +1,19 @@
+{
+    "services": {
+        "create": {
+            "service": "mdi:timer-plus-outline"
+        },
+        "pause": {
+            "service": "mdi:timer-pause-outline"
+        },
+        "resume": {
+            "service": "mdi:timer-play-outline"
+        },
+        "cancel": {
+            "service": "mdi:timer-off-outline"
+        },
+        "extend": {
+            "service": "mdi:timer-plus"
+        }
+    }
+}

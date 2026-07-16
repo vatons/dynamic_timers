@@ -1,0 +1,125 @@
+{
+    "config": {
+        "step": {
+            "user": {
+                "title": "Dynamic Timers",
+                "description": "Set up Dynamic Timers to create and manage programmable, persistent timers at runtime."
+            }
+        },
+        "abort": {
+            "single_instance_allowed": "Already configured. Only a single instance is possible."
+        }
+    },
+    "issues": {
+        "deprecated_yaml": {
+            "title": "Dynamic Timers YAML configuration is deprecated",
+            "description": "Dynamic Timers is now configured via the UI and your YAML configuration was imported automatically. Remove the `dynamic_timers:` entry from your configuration.yaml to fix this issue."
+        }
+    },
+    "exceptions": {
+        "not_loaded": {
+            "message": "Dynamic Timers is not set up"
+        },
+        "timer_not_found": {
+            "message": "Timer '{name}' not found"
+        },
+        "timer_not_active": {
+            "message": "Timer '{name}' is not active and cannot be extended"
+        },
+        "invalid_expiry": {
+            "message": "Invalid expiry timestamp '{expiry}'. Expected ISO 8601 format like '2026-07-16T22:30:00'"
+        }
+    },
+    "services": {
+        "create": {
+            "name": "Create timer",
+            "description": "Creates a new dynamic timer that executes actions when it expires. Optionally returns the timer name as response data.",
+            "fields": {
+                "name": {
+                    "name": "Timer name",
+                    "description": "Unique name for the timer. If not provided, a UUID will be generated."
+                },
+                "duration": {
+                    "name": "Duration",
+                    "description": "Duration in seconds before the timer expires."
+                },
+                "actions": {
+                    "name": "Actions",
+                    "description": "List of actions to execute when the timer expires."
+                },
+                "restart_behavior": {
+                    "name": "Restart behavior",
+                    "description": "What to do with this timer when Home Assistant restarts."
+                },
+                "groups": {
+                    "name": "Groups",
+                    "description": "List of group names this timer belongs to for batch operations."
+                }
+            }
+        },
+        "pause": {
+            "name": "Pause timer",
+            "description": "Pauses a timer or all timers in a group.",
+            "fields": {
+                "name": {
+                    "name": "Timer name",
+                    "description": "Name of the timer to pause. Provide either name or group."
+                },
+                "group": {
+                    "name": "Group name",
+                    "description": "Name of the group to pause. Provide either name or group."
+                }
+            }
+        },
+        "resume": {
+            "name": "Resume timer",
+            "description": "Resumes a paused timer or all paused timers in a group.",
+            "fields": {
+                "name": {
+                    "name": "Timer name",
+                    "description": "Name of the timer to resume. Provide either name or group."
+                },
+                "group": {
+                    "name": "Group name",
+                    "description": "Name of the group to resume. Provide either name or group."
+                }
+            }
+        },
+        "cancel": {
+            "name": "Cancel timer",
+            "description": "Cancels a timer or all timers in a group without executing actions. Cancelling a timer that does not exist is not an error.",
+            "fields": {
+                "name": {
+                    "name": "Timer name",
+                    "description": "Name of the timer to cancel. Provide either name or group."
+                },
+                "group": {
+                    "name": "Group name",
+                    "description": "Name of the group to cancel. Provide either name or group."
+                }
+            }
+        },
+        "extend": {
+            "name": "Extend timer",
+            "description": "Extends a timer or all active timers in a group by adding time or setting a new expiry.",
+            "fields": {
+                "name": {
+                    "name": "Timer name",
+                    "description": "Name of the timer to extend. Provide either name or group."
+                },
+                "group": {
+                    "name": "Group name",
+                    "description": "Name of the group to extend. Provide either name or group."
+                },
+                "add_duration": {
+                    "name": "Add duration",
+                    "description": "Positive number of seconds to add to the timer's current expiry. Provide either add_duration or new_expiry."
+                },
+                "new_expiry": {
+                    "name": "New expiry",
+                    "description": "New absolute expiry time in ISO 8601 format. Interpreted as local time unless a timezone offset is included. Provide either add_duration or new_expiry."
+                }
+            }
+        }
+    }
+}

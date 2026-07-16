@@ -1,50 +1,45 @@
 """Binary sensor platform for Dynamic Timers."""
+
+from __future__ import annotations
+
 import logging
 
 from homeassistant.components.binary_sensor import BinarySensorEntity
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.typing import ConfigType, DiscoveryInfoType
 
 from .const import DOMAIN
+from .entity import DynamicTimersEntity
+from .timer_manager import TimerManager
 
 _LOGGER = logging.getLogger(__name__)
 
 
-async def async_setup_platform(
+async def async_setup_entry(
     hass: HomeAssistant,
-    config: ConfigType,
+    entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
-    discovery_info: DiscoveryInfoType = None,
 ) -> None:
     """Set up the Dynamic Timers binary sensor platform."""
-    manager = hass.data[DOMAIN]["manager"]
-    async_add_entities([DynamicTimersReadySensor(hass, manager)], True)
+    manager: TimerManager = hass.data[DOMAIN]["manager"]
+    async_add_entities([DynamicTimersReadySensor(manager)])
 
 
-class DynamicTimersReadySensor(BinarySensorEntity):
+class DynamicTimersReadySensor(DynamicTimersEntity, BinarySensorEntity):
     """Binary sensor showing if the timer system is ready."""
 
-    def __init__(self, hass: HomeAssistant, manager) -> None:
+    _attr_name = "Ready"
+    _attr_icon = "mdi:check-circle"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, manager: TimerManager) -> None:
         """Initialize the binary sensor."""
-        self.hass = hass
-        self._manager = manager
-        self._attr_name = "Dynamic Timers Ready"
+        super().__init__(manager)
         self._attr_unique_id = f"{DOMAIN}_ready"
-        self._attr_icon = "mdi:check-circle"
-        self._attr_device_class = None
 
     @property
-    def is_on(self):
+    def is_on(self) -> bool:
         """Return true if the timer system is ready."""
         return self._manager.ready
-
-    @property
-    def should_poll(self):
-        """Enable polling for this sensor."""
-        return True
-
-    async def async_update(self):
-        """Update the sensor state."""
-        # The manager updates itself, we just need to refresh
-        pass
