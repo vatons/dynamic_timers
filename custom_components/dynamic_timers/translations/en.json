@@ -21,13 +21,13 @@
             "message": "Dynamic Timers is not set up"
         },
         "timer_not_found": {
-            "message": "Timer '{name}' not found"
+            "message": "Timer {name} not found"
         },
         "timer_not_active": {
-            "message": "Timer '{name}' is not active and cannot be extended"
+            "message": "Timer {name} is not active and cannot be extended"
         },
         "invalid_expiry": {
-            "message": "Invalid expiry timestamp '{expiry}'. Expected ISO 8601 format like '2026-07-16T22:30:00'"
+            "message": "Invalid expiry timestamp {expiry}. Expected ISO 8601 format like 2026-07-16T22:30:00"
         }
     },
     "services": {
