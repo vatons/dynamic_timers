@@ -12,13 +12,13 @@ import uuid
 from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
 from homeassistant.core import CALLBACK_TYPE, Context, HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
-from homeassistant.helpers import template
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_point_in_time
-from homeassistant.helpers.json import json_bytes
+from homeassistant.helpers.script import DATA_SCRIPTS, Script, script_stack_cv
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
+from .actions import async_check_permission, async_compile_actions, to_storable
 from .const import (
     DATA_RESTART_HANDLED,
     DOMAIN,
@@ -53,6 +53,7 @@ class TimerManager:
         self._store: Store = Store(hass, STORAGE_VERSION, STORAGE_KEY)
         self._unsub_expiry: dict[str, CALLBACK_TYPE] = {}
         self._unsub_started: CALLBACK_TYPE | None = None
+        self._running: set[Script] = set()
         self._ready = False
         self._stopped = False
 
@@ -117,44 +118,6 @@ class TimerManager:
                 translation_key="duration_too_long",
                 translation_placeholders={"duration": str(seconds)},
             ) from err
-
-    @staticmethod
-    def _validate_storable(name: str, timer: dict[str, Any]) -> None:
-        """Reject a timer that cannot be saved.
-
-        All timers share one storage file, so a single value that cannot be
-        serialized would prevent every timer from being persisted.
-        """
-        try:
-            json_bytes({name: timer})
-        except (TypeError, ValueError) as err:
-            raise ServiceValidationError(
-                f"Timer '{name}' contains data that cannot be saved: {err}",
-                translation_domain=DOMAIN,
-                translation_key="not_storable",
-                translation_placeholders={"name": name, "error": str(err)},
-            ) from err
-
-    async def _validate_event_permission(
-        self, actions: list[dict[str, Any]], context: Context | None
-    ) -> None:
-        """Only let administrators create timers that fire events.
-
-        Home Assistant restricts firing events to administrators, because any
-        automation may act on them. Calls without a user (from automations)
-        are trusted.
-        """
-        if context is None or context.user_id is None:
-            return
-        if not any("event" in action for action in actions):
-            return
-        user = await self.hass.auth.async_get_user(context.user_id)
-        if user is None or not user.is_admin:
-            raise ServiceValidationError(
-                "Only administrators can create timers that fire events",
-                translation_domain=DOMAIN,
-                translation_key="event_requires_admin",
-            )
 
     def _raise_not_found(self, name: str) -> None:
         """Raise a validation error for an unknown timer."""
@@ -221,7 +184,7 @@ class TimerManager:
         # execution is not clobbered by the cleanup above.
         for name, timer in to_execute:
             self._fire_expired(name, timer)
-            self.hass.async_create_task(self._execute_timer_actions(timer))
+            self.hass.async_create_task(self._execute_timer_actions(name, timer))
 
     def _process_restored_timers(
         self, restored: dict[str, dict[str, Any]], restarted: bool
@@ -319,6 +282,17 @@ class TimerManager:
             unsub()
         self._unsub_expiry.clear()
 
+        # Do not wait for a script that is waiting for us, which happens when a
+        # timer's own actions reload this integration.
+        stack = script_stack_cv.get() or []
+        await asyncio.gather(
+            *(
+                script.async_stop(update_state=False)
+                for script in self._running
+                if script.unique_id not in stack
+            )
+        )
+
         self._ready = False
         await self._store.async_save({"timers": self._timers})
         _LOGGER.info("Timer manager stopped")
@@ -383,7 +357,7 @@ class TimerManager:
         _LOGGER.info("Timer '%s' expired", name)
         self._fire_expired(name, timer)
 
-        await self._execute_timer_actions(timer)
+        await self._execute_timer_actions(name, timer)
 
     def _fire_expired(self, name: str, timer: dict[str, Any]) -> None:
         """Fire the expired lifecycle event for a timer."""
@@ -397,27 +371,42 @@ class TimerManager:
     # Action execution
     # ------------------------------------------------------------------
 
-    async def _execute_timer_actions(self, timer: dict[str, Any]) -> None:
-        """Execute timer actions in order, stopping if one fails.
+    async def _execute_timer_actions(self, name: str, timer: dict[str, Any]) -> None:
+        """Run a timer's actions as a Home Assistant script."""
+        try:
+            sequence = await async_compile_actions(self.hass, timer.get("actions", []))
+        except ServiceValidationError as err:
+            _LOGGER.error("Cannot run the actions of timer '%s': %s", name, err)
+            return
 
-        An action with `continue_on_error: true` does not stop the sequence.
+        script = Script(
+            self.hass,
+            sequence,
+            name,
+            DOMAIN,
+            running_description="timer actions",
+            logger=_LOGGER,
+        )
+        self._running.add(script)
+        try:
+            await script.async_run(context=self._timer_context(timer))
+        except Exception:  # noqa: BLE001
+            # The script has already logged what went wrong and where
+            _LOGGER.error("The actions of timer '%s' were stopped by an error", name)
+        finally:
+            self._running.discard(script)
+            self._forget_script(script)
+
+    def _forget_script(self, script: Script) -> None:
+        """Remove a finished script from Home Assistant's list of scripts.
+
+        Scripts are normally long-lived, so Home Assistant never drops them. We
+        create one per expired timer, which would leak memory. The list must not
+        be emptied: Home Assistant would register another shutdown listener.
         """
-        context = self._timer_context(timer)
-
-        for action in timer.get("actions", []):
-            try:
-                if action.get("enabled", True) is False:
-                    continue
-
-                if "event" in action:
-                    await self._execute_event_action(action, context)
-                else:
-                    await self._execute_service_action(action, context)
-
-            except Exception:
-                _LOGGER.exception("Error executing action %s", action)
-                if not action.get("continue_on_error", False):
-                    return
+        scripts = self.hass.data.get(DATA_SCRIPTS, [])
+        if len(scripts) > 1:
+            scripts[:] = [item for item in scripts if item["instance"] is not script]
 
     @staticmethod
     def _timer_context(timer: dict[str, Any]) -> Context:
@@ -427,73 +416,6 @@ class TimerManager:
         permission checks that apply to the user who created the timer.
         """
         return Context(user_id=timer.get("user_id"), parent_id=timer.get("context_id"))
-
-    async def _execute_event_action(
-        self, action: dict[str, Any], context: Context
-    ) -> None:
-        """Execute an event action."""
-        event = action.get("event")
-        event_data = action.get("event_data", {})
-
-        # Render templates at execution time
-        event_data = self._render_templates(event_data)
-
-        self.hass.bus.async_fire(event, event_data, context=context)
-        _LOGGER.debug("Fired event '%s' with data: %s", event, event_data)
-
-    async def _execute_service_action(
-        self, action: dict[str, Any], context: Context
-    ) -> None:
-        """Execute a service action."""
-        # 'service' is accepted as an alternative to 'action'
-        service = action.get("action") or action.get("service")
-
-        if not service:
-            _LOGGER.error(
-                "Service action missing 'action' or 'service' field: %s", action
-            )
-            return
-
-        service_data = action.get("data", {})
-        target = action.get("target", {})
-
-        # Render templates at execution time
-        service_data = self._render_templates(service_data)
-        target = self._render_templates(target)
-
-        # Split service into domain and service name
-        if "." in service:
-            domain, service_name = service.split(".", 1)
-        else:
-            _LOGGER.error("Invalid service format: %s", service)
-            return
-
-        await self.hass.services.async_call(
-            domain,
-            service_name,
-            service_data,
-            blocking=True,
-            context=context,
-            target=target,
-        )
-        _LOGGER.debug("Called service '%s' with data: %s", service, service_data)
-
-    def _render_templates(self, data: Any) -> Any:
-        """Recursively render templates in data."""
-        if isinstance(data, dict):
-            return {key: self._render_templates(value) for key, value in data.items()}
-        if isinstance(data, list):
-            return [self._render_templates(item) for item in data]
-        # Plain strings must be left alone: rendering converts the result to a
-        # native type, turning e.g. "+447700900123" into a number.
-        if isinstance(data, str) and template.is_template_string(data):
-            try:
-                tpl = template.Template(data, self.hass)
-                return tpl.async_render()
-            except Exception as err:
-                _LOGGER.warning("Failed to render template '%s': %s", data, err)
-                return data
-        return data
 
     # ------------------------------------------------------------------
     # Timer operations
@@ -516,7 +438,12 @@ class TimerManager:
         if isinstance(actions, dict):
             actions = [actions]
 
-        await self._validate_event_permission(actions, context)
+        # Validate before touching any existing timer with this name, so a
+        # rejected call leaves it running.
+        user_id = context.user_id if context else None
+        actions = to_storable(actions)
+        sequence = await async_compile_actions(self.hass, actions)
+        await async_check_permission(self.hass, sequence, user_id)
 
         # Generate name if not provided
         if not name:
@@ -533,13 +460,9 @@ class TimerManager:
             "actions": actions,
             "restart_behavior": restart_behavior,
             "groups": groups,
-            "user_id": context.user_id if context else None,
+            "user_id": user_id,
             "context_id": context.id if context else None,
         }
-
-        # Validate before touching any existing timer with this name, so a
-        # rejected call leaves it running.
-        self._validate_storable(name, timer)
 
         replaced = self._timers.pop(name, None)
         self._timers[name] = timer

@@ -1,64 +1,116 @@
-"""Validation of timer actions."""
+"""Validation of timer actions, which use Home Assistant's script syntax."""
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from typing import Any
 
-from homeassistant.helpers import config_validation as cv, template
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.json import json_bytes
+from homeassistant.helpers.script import async_validate_actions_config
+from homeassistant.util.json import json_loads
 import voluptuous as vol
 
+from .const import DOMAIN
 
-def _data(value: Any) -> Any:
-    """Validate action data: a mapping, a template producing one, or empty."""
-    if (
-        value is None
-        or isinstance(value, dict)
-        or (isinstance(value, str) and template.is_template_string(value))
-    ):
-        return value
-    raise vol.Invalid("expected a mapping or a template")
-
-
-_COMMON = {
-    vol.Optional("alias"): cv.string,
-    vol.Optional("enabled"): cv.boolean,
-    vol.Optional("continue_on_error"): cv.boolean,
+# Steps a non-admin may use. Home Assistant only lets administrators fire events
+# and subscribe to triggers, and device actions are not guaranteed to check the
+# user's permissions. This is an allow-list so that step types added by future
+# Home Assistant versions are not exposed by accident.
+_NON_ADMIN_STEPS = {
+    cv.SCRIPT_ACTION_ACTIVATE_SCENE,
+    cv.SCRIPT_ACTION_CALL_SERVICE,
+    cv.SCRIPT_ACTION_CHECK_CONDITION,
+    cv.SCRIPT_ACTION_CHOOSE,
+    cv.SCRIPT_ACTION_DELAY,
+    cv.SCRIPT_ACTION_IF,
+    cv.SCRIPT_ACTION_PARALLEL,
+    cv.SCRIPT_ACTION_REPEAT,
+    cv.SCRIPT_ACTION_SEQUENCE,
+    cv.SCRIPT_ACTION_STOP,
+    cv.SCRIPT_ACTION_VARIABLES,
+    cv.SCRIPT_ACTION_WAIT_TEMPLATE,
 }
 
-_EVENT_SCHEMA = vol.Schema(
-    {
-        **_COMMON,
-        vol.Required("event"): vol.All(cv.string, vol.Length(min=1)),
-        vol.Optional("event_data"): _data,
-    }
-)
 
-_SERVICE_SCHEMA = vol.Schema(
-    {
-        **_COMMON,
-        # As in Home Assistant scripts, 'service' is accepted for 'action'
-        vol.Exclusive("action", "service"): cv.service,
-        vol.Exclusive("service", "service"): cv.service,
-        vol.Optional("data"): _data,
-        vol.Optional("target"): _data,
-        # Added by the Home Assistant UI editor; has no effect
-        vol.Optional("metadata"): dict,
-    }
-)
+def to_storable(actions: list[Any]) -> list[Any]:
+    """Return actions as they will be read back from storage.
+
+    All timers share one storage file, so a single value that cannot be
+    serialized would prevent every timer from being persisted.
+    """
+    try:
+        return json_loads(json_bytes(actions))
+    except (TypeError, ValueError) as err:
+        raise ServiceValidationError(
+            f"Timer actions contain data that cannot be saved: {err}",
+            translation_domain=DOMAIN,
+            translation_key="not_storable",
+            translation_placeholders={"error": str(err)},
+        ) from err
 
 
-def _action(value: Any) -> dict[str, Any]:
-    """Validate a single timer action."""
-    if not isinstance(value, dict):
-        raise vol.Invalid("expected a mapping")
-    if "event" in value:
-        return _EVENT_SCHEMA(value)
-    if "action" in value or "service" in value:
-        return _SERVICE_SCHEMA(value)
-    raise vol.Invalid(
-        "unsupported timer action: expected 'action' (or 'service') or 'event', "
-        f"got {', '.join(map(str, value)) or 'nothing'}"
-    )
+async def async_compile_actions(
+    hass: HomeAssistant, actions: list[Any]
+) -> list[dict[str, Any]]:
+    """Validate raw actions and return a sequence ready for a Script.
+
+    The result contains template objects and cannot be stored.
+    """
+    # Validation may modify nested data, so work on a copy
+    actions = to_storable(actions)
+    try:
+        return await async_validate_actions_config(hass, cv.SCRIPT_SCHEMA(actions))
+    except (vol.Invalid, HomeAssistantError) as err:
+        raise ServiceValidationError(
+            f"Invalid timer actions: {err}",
+            translation_domain=DOMAIN,
+            translation_key="invalid_actions",
+            translation_placeholders={"error": str(err)},
+        ) from err
 
 
-ACTIONS_SCHEMA = vol.All(cv.ensure_list, vol.Length(min=1), [_action])
+def _iter_step_types(sequence: list[dict[str, Any]]) -> Iterator[str]:
+    """Yield the type of every step in a compiled sequence, including nested."""
+    for step in sequence:
+        step_type = cv.determine_script_action(step)
+        yield step_type
+
+        nested: list[list[dict[str, Any]]] = []
+        if step_type == cv.SCRIPT_ACTION_CHOOSE:
+            nested = [option["sequence"] for option in step["choose"]]
+            nested.append(step.get("default", []))
+        elif step_type == cv.SCRIPT_ACTION_IF:
+            nested = [step["then"], step.get("else", [])]
+        elif step_type == cv.SCRIPT_ACTION_PARALLEL:
+            nested = [branch["sequence"] for branch in step["parallel"]]
+        elif step_type == cv.SCRIPT_ACTION_REPEAT:
+            nested = [step["repeat"]["sequence"]]
+        elif step_type == cv.SCRIPT_ACTION_SEQUENCE:
+            nested = [step["sequence"]]
+        for nested_sequence in nested:
+            yield from _iter_step_types(nested_sequence)
+
+
+async def async_check_permission(
+    hass: HomeAssistant, sequence: list[dict[str, Any]], user_id: str | None
+) -> None:
+    """Reject steps that only administrators may use.
+
+    Calls without a user (from automations) are trusted.
+    """
+    if user_id is None:
+        return
+    user = await hass.auth.async_get_user(user_id)
+    if user is not None and user.is_admin:
+        return
+    for step_type in _iter_step_types(sequence):
+        if step_type not in _NON_ADMIN_STEPS:
+            raise ServiceValidationError(
+                f"Only administrators can use '{step_type}' in timer actions",
+                translation_domain=DOMAIN,
+                translation_key="action_requires_admin",
+                translation_placeholders={"action": step_type},
+            )

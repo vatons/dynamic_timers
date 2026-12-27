@@ -7,7 +7,7 @@ A Home Assistant custom integration that creates fully programmable, persistent 
 - **Dynamic Timer Creation**: Create timers programmatically via service calls (no YAML configuration needed)
 - **Exact Scheduling**: Each timer fires at its precise expiry moment — no polling
 - **Persistent Storage**: Timers survive Home Assistant restarts with configurable behavior
-- **Action Execution**: Execute actions when timers expire (fire events or call services)
+- **Full Script Syntax**: Run anything a Home Assistant script can, including delays, conditions and `choose`
 - **Lifecycle Events**: `dynamic_timers.created`, `.expired`, and `.cancelled` events for automations
 - **Timer Management**: Pause, resume, cancel, and extend timers on the fly
 - **Group Operations**: Organize timers into groups for batch control
@@ -15,6 +15,8 @@ A Home Assistant custom integration that creates fully programmable, persistent 
 - **Real-time Monitoring**: Sensor entity shows all timers with expiry times
 
 ## Installation
+
+Requires Home Assistant 2024.8 or later.
 
 ### HACS (Recommended)
 
@@ -57,17 +59,20 @@ Create a new timer that executes actions when it expires.
 |-----------|----------|-------------|---------|
 | `name` | No | Unique timer name (auto-generated if omitted) | `living_room_light` |
 | `duration` | Yes | Duration in seconds (minimum 1) | `300` |
-| `actions` | Yes | List of actions to execute on expiry (can be a single dict or list) | See examples below |
+| `actions` | Yes | Script syntax: a single action or a list | See examples below |
 | `restart_behavior` | No | What to do on HA restart: `resume`, `skip`, or `execute` (default: `resume`) | `resume` |
 | `groups` | No | List of group names for batch operations | `["lights", "safety"]` |
 
 Creating a timer with a name that is already in use replaces the existing timer.
 
-**Supported actions:** each entry must either call an action (`action`, with optional `data` and `target`) or fire an event (`event`, with optional `event_data`). Script syntax such as `delay`, `choose` or conditions is not supported and is rejected when the timer is created — call a script instead. Each entry also accepts `alias`, `enabled: false` to skip it, and `continue_on_error: true`.
+**Actions** use the same syntax as Home Assistant scripts and automations, so everything they support works here: `delay`, `choose`, `if`, `repeat`, `parallel`, conditions, `wait_template`, response variables, `enabled` and so on. In the UI you can build them with the visual action editor. Invalid actions are rejected when the timer is created.
 
-Actions run **in order**, each finishing before the next starts. If one fails, the remaining actions are skipped unless it sets `continue_on_error: true`.
+- Actions run in order. If one fails, the rest are skipped. As in scripts, `continue_on_error: true` lets the sequence carry on past an ordinary action error, but not past a mistake such as an action that does not exist.
+- Conditions and templates are evaluated when the timer expires. If you create the timer from an automation or script, see [Using Templates in Actions](#using-templates-in-actions).
+- Once a timer has expired it no longer exists, so cancelling or replacing it does not stop actions that are already running.
+- A sequence that is part way through (for example in a `delay`) when Home Assistant restarts or the integration is reloaded is stopped and **not** resumed. For a long wait that must survive a restart, create a [second timer](#cascading-timers) instead of using `delay`.
 
-Actions run with the permissions of the user who created the timer. Timers created by automations run with full access, as automations do. Only administrators can create timers with `event` actions, matching Home Assistant's own rule for firing events; other users can trigger an automation from the `dynamic_timers.expired` event instead.
+**Permissions:** actions run with the permissions of the user who created the timer. Timers created by automations run with full access, as automations do. Only administrators can use `event`, `wait_for_trigger`, device actions and `set_conversation_response`, at any level of nesting; other users can trigger an automation from the `dynamic_timers.expired` event instead. A script started by a non-administrator counts as that user.
 
 The service optionally returns the timer name as response data — useful when the name is auto-generated:
 
@@ -518,7 +523,29 @@ data:
 
 ### Conditional Actions Based on State
 
-Use templates to conditionally execute actions (using raw template syntax):
+Use `if` or `choose` to decide what to do when the timer expires:
+
+```yaml
+service: dynamic_timers.create
+data:
+  name: door_check
+  duration: 600
+  actions:
+    - if:
+        - condition: state
+          entity_id: binary_sensor.door
+          state: "on"
+      then:
+        - action: notify.mobile_app
+          data:
+            message: "Door still open after 10 minutes!"
+        - delay: "00:01:00"
+        - action: siren.turn_on
+          target:
+            entity_id: siren.hallway
+```
+
+Or use a template to change the content of an action (using raw template syntax):
 
 ```yaml
 service: dynamic_timers.create
@@ -554,7 +581,7 @@ data:
 - **Use `{% raw %}` blocks** around templates to prevent Home Assistant from rendering them at service call time
 - Example: `message: "{% raw %}{{ now() }}{% endraw %}"`
 - Check template syntax in Home Assistant Template Dev Tools
-- Review logs for template rendering errors
+- Review logs for template rendering errors; an action whose template fails to render is not run
 
 ## Contributing
 

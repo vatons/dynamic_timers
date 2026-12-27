@@ -23,7 +23,7 @@ create:
             room: living_room
       required: true
       selector:
-        object:
+        action:
     restart_behavior:
       default: resume
       required: false

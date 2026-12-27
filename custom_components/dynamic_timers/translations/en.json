@@ -23,14 +23,17 @@
         "invalid_expiry": {
             "message": "Invalid expiry timestamp {expiry}. Expected ISO 8601 format like 2026-07-16T22:30:00"
         },
-        "event_requires_admin": {
-            "message": "Only administrators can create timers that fire events. Use an automation triggered by the dynamic_timers.expired event instead"
+        "action_requires_admin": {
+            "message": "Only administrators can use {action} in timer actions. Use an automation triggered by the dynamic_timers.expired event instead"
         },
         "duration_too_long": {
             "message": "Duration of {duration} seconds is too long"
         },
         "not_storable": {
-            "message": "Timer {name} contains data that cannot be saved: {error}"
+            "message": "Timer actions contain data that cannot be saved: {error}"
+        },
+        "invalid_actions": {
+            "message": "Invalid timer actions: {error}"
         }
     },
     "services": {
@@ -48,7 +51,7 @@
                 },
                 "actions": {
                     "name": "Actions",
-                    "description": "List of actions to run in order when the timer expires. Each must call an action or fire an event."
+                    "description": "Actions to run when the timer expires. Supports everything a Home Assistant script does."
                 },
                 "restart_behavior": {
                     "name": "Restart behavior",

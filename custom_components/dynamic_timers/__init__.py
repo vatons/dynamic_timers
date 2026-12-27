@@ -17,7 +17,6 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.typing import ConfigType
 import voluptuous as vol
 
-from .actions import ACTIONS_SCHEMA
 from .const import DOMAIN, RESTART_EXECUTE, RESTART_RESUME, RESTART_SKIP
 from .timer_manager import TimerManager
 
@@ -31,7 +30,8 @@ SERVICE_CREATE_SCHEMA = vol.Schema(
     {
         vol.Optional("name"): cv.string,
         vol.Required("duration"): vol.All(vol.Coerce(float), vol.Range(min=1)),
-        vol.Required("actions"): ACTIONS_SCHEMA,
+        # Validated in full by the manager
+        vol.Required("actions"): vol.All(cv.ensure_list, vol.Length(min=1)),
         vol.Optional("restart_behavior", default=RESTART_RESUME): vol.In(
             [RESTART_RESUME, RESTART_SKIP, RESTART_EXECUTE]
         ),

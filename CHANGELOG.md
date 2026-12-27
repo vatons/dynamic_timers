@@ -5,7 +5,7 @@
 ### Security
 
 - Timer actions now run with the permissions of the user who created the timer. Previously they ran as the system, letting non-admin users call admin-only services. Timers stored by earlier versions have no recorded creator and still run as before.
-- Only administrators, and automations, can create timers with `event` actions.
+- Only administrators, and automations, can use `event`, `wait_for_trigger`, device actions and `set_conversation_response` in timer actions.
 
 ### Removed
 
@@ -13,10 +13,17 @@
 - Import of `dynamic_timers:` YAML configuration. Add the integration through the UI and remove the YAML line.
 - Migration of v1 stored timestamps.
 
+### Added
+
+- Timer actions now run on Home Assistant's own script engine, adding `delay`, `choose`, `if`, `repeat`, `parallel`, conditions, `wait_template`, device actions, response variables and templated action names.
+- The visual action editor is available for `actions` in the UI.
+
 ### Changed behavior
 
-- Actions are validated when the timer is created. Unsupported actions (such as `delay`), unknown keys and empty action lists are now rejected; previously they were accepted and ignored.
+- Requires Home Assistant 2024.8 or later.
+- Actions are validated when the timer is created. Invalid actions, unknown keys and empty action lists are rejected; previously they were accepted and ignored.
 - Actions run in order, each finishing before the next starts. A failing action stops the rest unless it sets `continue_on_error: true`.
+- An action whose template fails to render is no longer run with the raw template text.
 - `pause`, `resume`, `cancel` and `extend` reject calls with both `name` and `group`, and `extend` rejects both `add_duration` and `new_expiry`; previously one was silently ignored.
 - Replacing a timer fires `dynamic_timers.cancelled`. The event has a new `replaced` field to tell this apart from a cancellation.
 - Timers whose actions run at restart now fire `dynamic_timers.expired`.

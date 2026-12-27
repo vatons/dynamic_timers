@@ -5,7 +5,11 @@ from datetime import timedelta
 
 from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
 from homeassistant.core import Context, CoreState, callback
-from homeassistant.exceptions import ServiceValidationError, Unauthorized
+from homeassistant.exceptions import (
+    HomeAssistantError,
+    ServiceValidationError,
+    Unauthorized,
+)
 from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
@@ -214,7 +218,7 @@ async def test_failed_action_stops_sequence(
     """Test a failing action stops the rest unless continue_on_error is set."""
 
     async def fail(call):
-        raise RuntimeError("boom")
+        raise HomeAssistantError("boom")
 
     hass.services.async_register("test", "fail", fail)
     calls = async_mock_service(hass, "test", "automation")
@@ -237,25 +241,33 @@ async def test_disabled_action_skipped(hass, init_integration, freezer):
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("actions", [[], None])
+async def test_empty_actions_rejected(hass, init_integration, actions):
+    """Test a timer needs at least one action."""
+    with pytest.raises(vol.Invalid):
+        await create(hass, actions=actions)
+
+
 @pytest.mark.parametrize(
     "actions",
     [
-        [],
-        None,
         [{}],
-        [{"delay": 5}],
+        ["text"],
+        [{"foo": 1}],
         [{"action": "nodot"}],
         [{"action": "a.b", "service": "a.b"}],
-        [{"action": "a.b", "entity_id": "light.x"}],
-        [{"action": "a.b", "data": "not a template"}],
+        [{"action": "a.b", "unknown": 1}],
+        [{"action": "a.b", "data": {"x": "{{ broken"}}],
+        [{"delay": "nonsense"}],
+        [{"device_id": "missing", "domain": "light", "type": "turn_on"}],
+        [{"if": [], "then": [{"foo": 1}]}],
         [{"action_type": "service", "service": "a.b"}],
         [{"action_type": "event", "event": "evt"}],
-        [{"event": ""}],
     ],
 )
 async def test_invalid_actions_rejected(hass, init_integration, actions):
     """Test invalid actions are rejected when the timer is created."""
-    with pytest.raises(vol.Invalid):
+    with pytest.raises(ServiceValidationError):
         await create(hass, actions=actions)
     assert get_timers(hass) == {}
 
@@ -265,7 +277,7 @@ async def test_invalid_actions_rejected(hass, init_integration, actions):
     [
         {"action": "test.automation"},
         [{"service": "test.automation"}],
-        [{"action": "test.automation", "data": None}],
+        [{"service": "test.automation", "entity_id": "light.x"}],
         [{"alias": "x", "action": "test.automation", "metadata": {}, "target": {}}],
         [{"action": "test.automation", "data": "{{ {'a': 1} }}"}],
     ],
@@ -375,8 +387,8 @@ async def test_automation_sees_restart_expired_event(hass, hass_storage):
         "automation",
         {
             "automation": {
-                "triggers": {"trigger": "event", "event_type": EVENT_TIMER_EXPIRED},
-                "actions": {"action": "test.seen"},
+                "trigger": {"platform": "event", "event_type": EVENT_TIMER_EXPIRED},
+                "action": {"action": "test.seen"},
             }
         },
     )
