@@ -10,12 +10,6 @@
             "single_instance_allowed": "Already configured. Only a single instance is possible."
         }
     },
-    "issues": {
-        "deprecated_yaml": {
-            "title": "Dynamic Timers YAML configuration is deprecated",
-            "description": "Dynamic Timers is now configured via the UI and your YAML configuration was imported automatically. Remove the `dynamic_timers:` entry from your configuration.yaml to fix this issue."
-        }
-    },
     "exceptions": {
         "not_loaded": {
             "message": "Dynamic Timers is not set up"
@@ -28,6 +22,9 @@
         },
         "invalid_expiry": {
             "message": "Invalid expiry timestamp {expiry}. Expected ISO 8601 format like 2026-07-16T22:30:00"
+        },
+        "event_requires_admin": {
+            "message": "Only administrators can create timers that fire events. Use an automation triggered by the dynamic_timers.expired event instead"
         },
         "duration_too_long": {
             "message": "Duration of {duration} seconds is too long"

@@ -2,6 +2,7 @@
 
 from homeassistant import config_entries
 from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.setup import async_setup_component
 
 from custom_components.dynamic_timers.const import DOMAIN
 
@@ -28,19 +29,8 @@ async def test_single_instance(hass, init_integration):
     assert result["reason"] == "single_instance_allowed"
 
 
-async def test_yaml_import(hass):
-    """Test that YAML configuration is imported into a config entry."""
-    from homeassistant.setup import async_setup_component
-
+async def test_yaml_not_supported(hass):
+    """Test YAML configuration does not create a config entry."""
     assert await async_setup_component(hass, DOMAIN, {DOMAIN: {}})
     await hass.async_block_till_done()
-
-    entries = hass.config_entries.async_entries(DOMAIN)
-    assert len(entries) == 1
-    assert entries[0].title == "Dynamic Timers"
-
-    # A repair issue should point the user at removing the YAML
-    from homeassistant.helpers import issue_registry as ir
-
-    registry = ir.async_get(hass)
-    assert registry.async_get_issue(DOMAIN, "deprecated_yaml") is not None
+    assert not hass.config_entries.async_entries(DOMAIN)

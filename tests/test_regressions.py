@@ -129,6 +129,35 @@ async def test_actions_run_as_creator(
     assert calls == [hass_admin_user.id]
 
 
+async def test_event_actions_require_admin(
+    hass, init_integration, freezer, hass_read_only_user, hass_admin_user
+):
+    """Test non-admins cannot fire arbitrary events through a timer."""
+    events = async_capture_events(hass, "evt")
+    actions = [*ACTIONS, {"event": "evt"}]
+    user = Context(user_id=hass_read_only_user.id)
+    with pytest.raises(ServiceValidationError):
+        await create(hass, actions=actions, context=user)
+    assert get_timers(hass) == {}
+
+    # Nor by nesting the event in a timer created by another timer
+    nested = {"name": "inner", "duration": 60, "actions": [{"event": "evt"}]}
+    await create(
+        hass,
+        actions=[{"action": "dynamic_timers.create", "data": nested}],
+        context=user,
+    )
+    await advance(hass, freezer, 61)
+    assert get_timers(hass) == {}
+
+    # Admins and automations (no user) still can
+    admin = Context(user_id=hass_admin_user.id)
+    await create(hass, name="admin", actions=[{"event": "evt"}], context=admin)
+    await create(hass, name="automation", actions=[{"event": "evt"}])
+    await advance(hass, freezer, 61)
+    assert len(events) == 2
+
+
 # --- Action execution -------------------------------------------------
 
 
@@ -219,7 +248,8 @@ async def test_disabled_action_skipped(hass, init_integration, freezer):
         [{"action": "a.b", "service": "a.b"}],
         [{"action": "a.b", "entity_id": "light.x"}],
         [{"action": "a.b", "data": "not a template"}],
-        [{"action_type": "event", "action": "a.b"}],
+        [{"action_type": "service", "service": "a.b"}],
+        [{"action_type": "event", "event": "evt"}],
         [{"event": ""}],
     ],
 )
@@ -235,7 +265,7 @@ async def test_invalid_actions_rejected(hass, init_integration, actions):
     [
         {"action": "test.automation"},
         [{"service": "test.automation"}],
-        [{"action_type": "service", "service": "test.automation", "data": None}],
+        [{"action": "test.automation", "data": None}],
         [{"alias": "x", "action": "test.automation", "metadata": {}, "target": {}}],
         [{"action": "test.automation", "data": "{{ {'a': 1} }}"}],
     ],

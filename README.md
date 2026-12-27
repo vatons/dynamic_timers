@@ -36,8 +36,6 @@ A Home Assistant custom integration that creates fully programmable, persistent 
 2. Click **Add Integration** and search for **Dynamic Timer System**
 3. Click to add it — no configuration needed
 
-> **Upgrading from v1?** The old `dynamic_timers:` YAML configuration is deprecated. It is imported automatically on the first restart; a repair issue will remind you to remove the YAML line. Existing stored timers are migrated automatically.
-
 ## Usage
 
 ### Entities
@@ -69,7 +67,7 @@ Creating a timer with a name that is already in use replaces the existing timer.
 
 Actions run **in order**, each finishing before the next starts. If one fails, the remaining actions are skipped unless it sets `continue_on_error: true`.
 
-Actions run with the permissions of the user who created the timer. Timers created by automations run with full access, as automations do.
+Actions run with the permissions of the user who created the timer. Timers created by automations run with full access, as automations do. Only administrators can create timers with `event` actions, matching Home Assistant's own rule for firing events; other users can trigger an automation from the `dynamic_timers.expired` event instead.
 
 The service optionally returns the timer name as response data — useful when the name is auto-generated:
 
@@ -115,22 +113,6 @@ data:
         transition: 5
 ```
 
-**Example - Turn off light (legacy format with action_type):**
-
-```yaml
-service: dynamic_timers.create
-data:
-  name: living_room_auto_off
-  duration: 300
-  actions:
-    - action_type: service
-      service: light.turn_off
-      target:
-        entity_id: light.living_room
-      data:
-        transition: 5
-```
-
 **Example - Fire event when timer expires:**
 
 ```yaml
@@ -145,22 +127,7 @@ data:
         timestamp: "{% raw %}{{ now().isoformat() }}{% endraw %}"
 ```
 
-**Example - Fire event (legacy format):**
-
-```yaml
-service: dynamic_timers.create
-data:
-  name: motion_timeout
-  duration: 600
-  actions:
-    - action_type: event
-      event: motion_timer_expired
-      event_data:
-        room: living_room
-        timestamp: "{% raw %}{{ now().isoformat() }}{% endraw %}"
-```
-
-**Example - Multiple actions with groups (modern format):**
+**Example - Multiple actions with groups:**
 
 ```yaml
 service: dynamic_timers.create
@@ -339,12 +306,10 @@ automation:
           restart_behavior: execute
           groups: ["safety"]
           actions:
-            - action_type: service
-              service: lock.lock
+            - action: lock.lock
               target:
                 entity_id: lock.front_door
-            - action_type: service
-              service: notify.mobile_app
+            - action: notify.mobile_app
               data:
                 message: "Front door auto-locked after 30 minutes"
 ```
@@ -540,16 +505,13 @@ data:
   name: first_timer
   duration: 300
   actions:
-    - action_type: event
-      event: first_timer_expired
-    - action_type: service
-      service: dynamic_timers.create
+    - event: first_timer_expired
+    - action: dynamic_timers.create
       data:
         name: second_timer
         duration: 300
         actions:
-          - action_type: service
-            service: light.turn_off
+          - action: light.turn_off
             target:
               entity_id: light.bedroom
 ```

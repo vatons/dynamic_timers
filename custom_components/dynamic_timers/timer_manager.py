@@ -20,8 +20,6 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .const import (
-    ACTION_EVENT,
-    ACTION_SERVICE,
     DATA_RESTART_HANDLED,
     DOMAIN,
     EVENT_TIMER_CANCELLED,
@@ -94,8 +92,8 @@ class TimerManager:
     def _parse_expiry(value: Any) -> datetime | None:
         """Parse an expiry value into an aware UTC datetime.
 
-        Naive timestamps (older stored data, user-supplied new_expiry) are
-        assumed to be local time.
+        Naive timestamps (user-supplied new_expiry) are assumed to be local
+        time.
         """
         if not isinstance(value, str):
             return None
@@ -136,6 +134,27 @@ class TimerManager:
                 translation_key="not_storable",
                 translation_placeholders={"name": name, "error": str(err)},
             ) from err
+
+    async def _validate_event_permission(
+        self, actions: list[dict[str, Any]], context: Context | None
+    ) -> None:
+        """Only let administrators create timers that fire events.
+
+        Home Assistant restricts firing events to administrators, because any
+        automation may act on them. Calls without a user (from automations)
+        are trusted.
+        """
+        if context is None or context.user_id is None:
+            return
+        if not any("event" in action for action in actions):
+            return
+        user = await self.hass.auth.async_get_user(context.user_id)
+        if user is None or not user.is_admin:
+            raise ServiceValidationError(
+                "Only administrators can create timers that fire events",
+                translation_domain=DOMAIN,
+                translation_key="event_requires_admin",
+            )
 
     def _raise_not_found(self, name: str) -> None:
         """Raise a validation error for an unknown timer."""
@@ -214,7 +233,6 @@ class TimerManager:
         """
         timers_to_remove: list[str] = []
         timers_to_execute: list[tuple[datetime, str, dict[str, Any]]] = []
-        changed = False
         now = dt_util.utcnow()
 
         for name, timer in restored.items():
@@ -235,12 +253,6 @@ class TimerManager:
                         )
                         timers_to_remove.append(name)
                         continue
-
-                    # Migrate any naive stored timestamp to aware UTC
-                    normalized = expiry.isoformat()
-                    if timer["expiry"] != normalized:
-                        timer["expiry"] = normalized
-                        changed = True
 
                     is_expired = expiry <= now
 
@@ -286,10 +298,8 @@ class TimerManager:
             self._timers.pop(name, None)
             self._unschedule_timer(name)
 
-        if timers_to_remove or changed:
-            self._schedule_save()
-
         if timers_to_remove:
+            self._schedule_save()
             _LOGGER.info(
                 "Processed %d expired/invalid timer(s) during startup",
                 len(timers_to_remove),
@@ -399,29 +409,10 @@ class TimerManager:
                 if action.get("enabled", True) is False:
                     continue
 
-                # Support both modern 'action' field and legacy 'action_type' field
-                action_type = action.get("action_type")
-
-                # If no action_type, check for modern 'action' field (service call)
-                # or 'event' field (event fire)
-                if not action_type:
-                    if "event" in action:
-                        action_type = ACTION_EVENT
-                    elif "action" in action or "service" in action:
-                        action_type = ACTION_SERVICE
-                    else:
-                        _LOGGER.warning(
-                            "Action missing both 'action_type' and 'action'/'event' fields: %s",
-                            action,
-                        )
-                        continue
-
-                if action_type == ACTION_EVENT:
+                if "event" in action:
                     await self._execute_event_action(action, context)
-                elif action_type == ACTION_SERVICE:
-                    await self._execute_service_action(action, context)
                 else:
-                    _LOGGER.warning("Unknown action type: %s", action_type)
+                    await self._execute_service_action(action, context)
 
             except Exception:
                 _LOGGER.exception("Error executing action %s", action)
@@ -454,7 +445,7 @@ class TimerManager:
         self, action: dict[str, Any], context: Context
     ) -> None:
         """Execute a service action."""
-        # Support both modern 'action' field and legacy 'service' field
+        # 'service' is accepted as an alternative to 'action'
         service = action.get("action") or action.get("service")
 
         if not service:
@@ -524,6 +515,8 @@ class TimerManager:
         # Convert single action dict to list
         if isinstance(actions, dict):
             actions = [actions]
+
+        await self._validate_event_permission(actions, context)
 
         # Generate name if not provided
         if not name:

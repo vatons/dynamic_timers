@@ -1,4 +1,4 @@
-"""Tests for Dynamic Timers restart behavior and storage migration."""
+"""Tests for Dynamic Timers restart behavior."""
 
 from datetime import datetime, timedelta
 
@@ -128,20 +128,6 @@ async def test_paused_timer_kept(hass, hass_storage):
     state = hass.states.get(SENSOR)
     assert state.state == "1"
     assert state.attributes["timers"]["paused"]["paused_duration"] == 90
-
-
-async def test_naive_timestamp_migrated_to_utc(hass, hass_storage):
-    """Test a naive stored timestamp (v1 data) is migrated to aware UTC."""
-    aware_local = dt_util.now() + timedelta(hours=2)
-    naive_local = aware_local.replace(tzinfo=None)
-    seed_storage(hass_storage, {"legacy": make_timer(naive_local.isoformat())})
-
-    await setup_entry(hass)
-
-    expiry = hass.states.get(SENSOR).attributes["timers"]["legacy"]["expiry"]
-    parsed = datetime.fromisoformat(expiry)
-    assert parsed.tzinfo is not None
-    assert parsed == dt_util.as_utc(aware_local)
 
 
 async def test_invalid_timer_removed(hass, hass_storage):

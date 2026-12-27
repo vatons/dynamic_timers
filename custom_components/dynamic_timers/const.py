@@ -21,10 +21,6 @@ RESTART_RESUME = "resume"  # Continue timer, execute if expired
 RESTART_SKIP = "skip"  # Discard timer if expired
 RESTART_EXECUTE = "execute"  # Always execute immediately
 
-# Action types
-ACTION_EVENT = "event"
-ACTION_SERVICE = "service"
-
 # Dispatcher signal fired whenever any timer changes
 SIGNAL_TIMERS_UPDATED = f"{DOMAIN}_updated"
 

@@ -7,8 +7,6 @@ from typing import Any
 from homeassistant.helpers import config_validation as cv, template
 import voluptuous as vol
 
-from .const import ACTION_EVENT, ACTION_SERVICE
-
 
 def _data(value: Any) -> Any:
     """Validate action data: a mapping, a template producing one, or empty."""
@@ -30,7 +28,6 @@ _COMMON = {
 _EVENT_SCHEMA = vol.Schema(
     {
         **_COMMON,
-        vol.Optional("action_type"): ACTION_EVENT,
         vol.Required("event"): vol.All(cv.string, vol.Length(min=1)),
         vol.Optional("event_data"): _data,
     }
@@ -39,8 +36,7 @@ _EVENT_SCHEMA = vol.Schema(
 _SERVICE_SCHEMA = vol.Schema(
     {
         **_COMMON,
-        vol.Optional("action_type"): ACTION_SERVICE,
-        # 'service' is the legacy name for 'action'
+        # As in Home Assistant scripts, 'service' is accepted for 'action'
         vol.Exclusive("action", "service"): cv.service,
         vol.Exclusive("service", "service"): cv.service,
         vol.Optional("data"): _data,

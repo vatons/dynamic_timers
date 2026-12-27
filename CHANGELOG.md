@@ -5,6 +5,13 @@
 ### Security
 
 - Timer actions now run with the permissions of the user who created the timer. Previously they ran as the system, letting non-admin users call admin-only services. Timers stored by earlier versions have no recorded creator and still run as before.
+- Only administrators, and automations, can create timers with `event` actions.
+
+### Removed
+
+- The legacy `action_type` action format. Use `action` or `event` on its own.
+- Import of `dynamic_timers:` YAML configuration. Add the integration through the UI and remove the YAML line.
+- Migration of v1 stored timestamps.
 
 ### Changed behavior
 
