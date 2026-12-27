@@ -18,6 +18,7 @@ from homeassistant.helpers.issue_registry import IssueSeverity, async_create_iss
 from homeassistant.helpers.typing import ConfigType
 import voluptuous as vol
 
+from .actions import ACTIONS_SCHEMA
 from .const import DOMAIN, RESTART_EXECUTE, RESTART_RESUME, RESTART_SKIP
 from .timer_manager import TimerManager
 
@@ -31,7 +32,7 @@ SERVICE_CREATE_SCHEMA = vol.Schema(
     {
         vol.Optional("name"): cv.string,
         vol.Required("duration"): vol.All(vol.Coerce(float), vol.Range(min=1)),
-        vol.Required("actions"): vol.Any(dict, vol.All(cv.ensure_list, [dict])),
+        vol.Required("actions"): ACTIONS_SCHEMA,
         vol.Optional("restart_behavior", default=RESTART_RESUME): vol.In(
             [RESTART_RESUME, RESTART_SKIP, RESTART_EXECUTE]
         ),
@@ -39,27 +40,32 @@ SERVICE_CREATE_SCHEMA = vol.Schema(
     }
 )
 
+NON_EMPTY_STRING = vol.All(cv.string, vol.Length(min=1))
+
 SERVICE_NAME_OR_GROUP_SCHEMA = vol.All(
     vol.Schema(
         {
-            vol.Optional("name"): cv.string,
-            vol.Optional("group"): cv.string,
+            vol.Optional("name"): NON_EMPTY_STRING,
+            vol.Optional("group"): NON_EMPTY_STRING,
         }
     ),
     cv.has_at_least_one_key("name", "group"),
+    cv.has_at_most_one_key("name", "group"),
 )
 
 SERVICE_EXTEND_SCHEMA = vol.All(
     vol.Schema(
         {
-            vol.Optional("name"): cv.string,
-            vol.Optional("group"): cv.string,
+            vol.Optional("name"): NON_EMPTY_STRING,
+            vol.Optional("group"): NON_EMPTY_STRING,
             vol.Optional("add_duration"): vol.All(vol.Coerce(float), vol.Range(min=1)),
             vol.Optional("new_expiry"): cv.string,
         }
     ),
     cv.has_at_least_one_key("name", "group"),
+    cv.has_at_most_one_key("name", "group"),
     cv.has_at_least_one_key("add_duration", "new_expiry"),
+    cv.has_at_most_one_key("add_duration", "new_expiry"),
 )
 
 
@@ -134,6 +140,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return unload_ok
 
 
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Delete stored timers so they do not come back if set up again later."""
+    await TimerManager(hass).async_remove_storage()
+
+
 def _register_services(hass: HomeAssistant) -> None:
     """Register all dynamic timer services."""
 
@@ -146,6 +157,7 @@ def _register_services(hass: HomeAssistant) -> None:
             actions=call.data["actions"],
             restart_behavior=call.data["restart_behavior"],
             groups=call.data["groups"],
+            context=call.context,
         )
         if call.return_response:
             return {"name": name}

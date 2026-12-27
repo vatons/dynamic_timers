@@ -28,6 +28,12 @@
         },
         "invalid_expiry": {
             "message": "Invalid expiry timestamp {expiry}. Expected ISO 8601 format like 2026-07-16T22:30:00"
+        },
+        "duration_too_long": {
+            "message": "Duration of {duration} seconds is too long"
+        },
+        "not_storable": {
+            "message": "Timer {name} contains data that cannot be saved: {error}"
         }
     },
     "services": {
@@ -45,7 +51,7 @@
                 },
                 "actions": {
                     "name": "Actions",
-                    "description": "List of actions to execute when the timer expires."
+                    "description": "List of actions to run in order when the timer expires. Each must call an action or fire an event."
                 },
                 "restart_behavior": {
                     "name": "Restart behavior",

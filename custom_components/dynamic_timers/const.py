@@ -4,6 +4,9 @@ DOMAIN = "dynamic_timers"
 STORAGE_KEY = "dynamic_timers.timers"
 STORAGE_VERSION = 1
 
+# hass.data flag: restart behavior was already applied since HA started
+DATA_RESTART_HANDLED = "restart_handled"
+
 # Delay (seconds) before persisting timer changes to disk. Writes are
 # debounced so bursts of changes result in a single write; a final write
 # always happens at shutdown.

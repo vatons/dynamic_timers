@@ -12,7 +12,7 @@ A Home Assistant custom integration that creates fully programmable, persistent 
 - **Timer Management**: Pause, resume, cancel, and extend timers on the fly
 - **Group Operations**: Organize timers into groups for batch control
 - **Template Support**: Use Home Assistant templates in action data
-- **Real-time Monitoring**: Sensor entity shows all active timers with expiry times
+- **Real-time Monitoring**: Sensor entity shows all timers with expiry times
 
 ## Installation
 
@@ -44,7 +44,7 @@ A Home Assistant custom integration that creates fully programmable, persistent 
 
 The integration creates two entities:
 
-- **`sensor.dynamic_timers`**: Shows count of active timers with full timer details in attributes
+- **`sensor.dynamic_timers`**: Shows the number of timers (active and paused) with full timer details in attributes
 - **`binary_sensor.dynamic_timers_ready`**: Shows when the system is ready after restart
 
 ### Services
@@ -62,6 +62,14 @@ Create a new timer that executes actions when it expires.
 | `actions` | Yes | List of actions to execute on expiry (can be a single dict or list) | See examples below |
 | `restart_behavior` | No | What to do on HA restart: `resume`, `skip`, or `execute` (default: `resume`) | `resume` |
 | `groups` | No | List of group names for batch operations | `["lights", "safety"]` |
+
+Creating a timer with a name that is already in use replaces the existing timer.
+
+**Supported actions:** each entry must either call an action (`action`, with optional `data` and `target`) or fire an event (`event`, with optional `event_data`). Script syntax such as `delay`, `choose` or conditions is not supported and is rejected when the timer is created — call a script instead. Each entry also accepts `alias`, `enabled: false` to skip it, and `continue_on_error: true`.
+
+Actions run **in order**, each finishing before the next starts. If one fails, the remaining actions are skipped unless it sets `continue_on_error: true`.
+
+Actions run with the permissions of the user who created the timer. Timers created by automations run with full access, as automations do.
 
 The service optionally returns the timer name as response data — useful when the name is auto-generated:
 
@@ -134,7 +142,7 @@ data:
     - event: motion_timer_expired
       event_data:
         room: living_room
-        timestamp: "{{ now().isoformat() }}"
+        timestamp: "{% raw %}{{ now().isoformat() }}{% endraw %}"
 ```
 
 **Example - Fire event (legacy format):**
@@ -149,7 +157,7 @@ data:
       event: motion_timer_expired
       event_data:
         room: living_room
-        timestamp: "{{ now().isoformat() }}"
+        timestamp: "{% raw %}{{ now().isoformat() }}{% endraw %}"
 ```
 
 **Example - Multiple actions with groups (modern format):**
@@ -247,7 +255,7 @@ data:
 
 ### Error handling
 
-`pause`, `resume`, and `extend` raise a validation error (visible in automation traces and the UI) if the named timer doesn't exist, and `extend` errors if the timer is paused — so typos surface instead of silently doing nothing. `cancel` is intentionally idempotent. Group operations skip members that aren't in a compatible state.
+`pause`, `resume`, and `extend` raise a validation error (visible in automation traces and the UI) if the named timer doesn't exist, and `extend` errors if the timer is paused — so typos surface instead of silently doing nothing. `cancel` is intentionally idempotent. Provide either `name` or `group`, not both; likewise `add_duration` or `new_expiry`. Group operations skip members that aren't in a compatible state.
 
 ## Events
 
@@ -256,8 +264,10 @@ The integration fires these events on the Home Assistant event bus, so you can t
 | Event | When | Data |
 |-------|------|------|
 | `dynamic_timers.created` | A timer is created | `name`, `expiry`, `groups` |
-| `dynamic_timers.expired` | A timer reaches its expiry | `name`, `groups` |
-| `dynamic_timers.cancelled` | A timer is cancelled | `name`, `groups` |
+| `dynamic_timers.expired` | A timer's actions are about to run, including on restart | `name`, `groups` |
+| `dynamic_timers.cancelled` | A timer is cancelled, or replaced by a new timer with the same name | `name`, `groups`, `replaced` |
+
+`replaced` is `true` when the timer was replaced rather than cancelled. If your automation re-creates cancelled timers, check that it is `false` to avoid a loop. Timers discarded by `restart_behavior: skip` fire no event.
 
 ```yaml
 automation:
@@ -276,31 +286,11 @@ automation:
 
 ### Auto-off for Lights
 
-Create a timer when motion is detected, cancel it if motion continues:
+Turn the light on with motion, start the timer when motion stops, and cancel it if motion returns:
 
 ```yaml
 automation:
-  - alias: "Living Room Motion - Start Timer"
-    trigger:
-      - platform: state
-        entity_id: binary_sensor.living_room_motion
-        to: "on"
-    action:
-      - service: light.turn_on
-        target:
-          entity_id: light.living_room
-      - service: dynamic_timers.create
-        data:
-          name: living_room_motion_timer
-          duration: 300
-          groups: ["motion_lights"]
-          actions:
-            - action_type: service
-              service: light.turn_off
-              target:
-                entity_id: light.living_room
-
-  - alias: "Living Room Motion - Reset Timer"
+  - alias: "Living Room Motion - Light On"
     trigger:
       - platform: state
         entity_id: binary_sensor.living_room_motion
@@ -309,14 +299,23 @@ automation:
       - service: dynamic_timers.cancel
         data:
           name: living_room_motion_timer
+      - service: light.turn_on
+        target:
+          entity_id: light.living_room
+
+  - alias: "Living Room Motion - Start Timer"
+    trigger:
+      - platform: state
+        entity_id: binary_sensor.living_room_motion
+        to: "off"
+    action:
       - service: dynamic_timers.create
         data:
           name: living_room_motion_timer
           duration: 300
           groups: ["motion_lights"]
           actions:
-            - action_type: service
-              service: light.turn_off
+            - action: light.turn_off
               target:
                 entity_id: light.living_room
 ```
@@ -386,15 +385,15 @@ automation:
                   group: safety
 ```
 
-### Monitor Active Timers
+### Monitor Timers
 
-Create a dashboard card to show all active timers:
+Create a dashboard card to show your timers:
 
 ```yaml
 type: entities
 entities:
   - entity: sensor.dynamic_timers
-    name: Active Timers
+    name: Timers
     secondary_info: last-changed
   - entity: binary_sensor.dynamic_timers_ready
     name: System Ready
@@ -440,6 +439,8 @@ The `restart_behavior` setting controls what happens to timers:
 - **`skip`**: Active timers continue running. If a timer expired while HA was down, it is discarded without executing actions.
 - **`execute`**: Timer actions are executed immediately on restart regardless of expiry time.
 
+Missed timers run in the order they were due. Reloading the integration is not a restart: running timers simply continue, and only those that expired in the meantime are handled. Removing the integration deletes all of its timers.
+
 **Examples:**
 
 ```yaml
@@ -479,13 +480,11 @@ data:
 
 ## Using Templates in Actions
 
-Templates in action data are **always rendered when the timer expires** (at execution time), not when the timer is created. This means templates will use the current state when the timer actually fires.
+Templates in action data are **rendered when the timer expires** (at execution time), not when the timer is created. This means templates will use the current state when the timer actually fires.
 
 ### Important: Preventing Home Assistant from Pre-Rendering Templates
 
-When you use `{{ }}` syntax in the Home Assistant UI or YAML, Home Assistant may render templates **before** sending them to the service. To prevent this and ensure templates are rendered at timer expiration, use **raw template syntax**:
-
-**Method 1: Raw template blocks (Recommended)**
+In automations and scripts, Home Assistant renders `{{ }}` **before** calling the service, so the timer receives the value from when it was created. To have a template rendered at expiry instead, wrap it in a **raw block**:
 
 ```yaml
 service: dynamic_timers.create
@@ -499,18 +498,9 @@ data:
       title: "{% raw %}Temperature: {{ states('sensor.temperature') }}°C{% endraw %}"
 ```
 
-**Method 2: Single quotes in YAML**
+Quoting style makes no difference: single-quoted templates are rendered early too.
 
-```yaml
-service: dynamic_timers.create
-data:
-  name: notification_timer
-  duration: 300
-  actions:
-    action: notify.mobile_app
-    data:
-      message: '{{ now().strftime("%H:%M:%S") }}'  # Single quotes prevent YAML processing
-```
+Text without template syntax is passed through unchanged, so values such as `"+447700900123"` or `"1234"` stay strings.
 
 **Example - Send notification with current time when timer expires:**
 
@@ -601,7 +591,6 @@ data:
 
 - **Use `{% raw %}` blocks** around templates to prevent Home Assistant from rendering them at service call time
 - Example: `message: "{% raw %}{{ now() }}{% endraw %}"`
-- Alternative: Use single quotes in YAML: `message: '{{ now() }}'`
 - Check template syntax in Home Assistant Template Dev Tools
 - Review logs for template rendering errors
 

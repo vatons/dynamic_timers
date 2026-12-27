@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta
 from functools import partial
 import logging
@@ -9,17 +10,19 @@ from typing import Any
 import uuid
 
 from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
-from homeassistant.core import CALLBACK_TYPE, HomeAssistant
+from homeassistant.core import CALLBACK_TYPE, Context, HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import template
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_point_in_time
+from homeassistant.helpers.json import json_bytes
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .const import (
     ACTION_EVENT,
     ACTION_SERVICE,
+    DATA_RESTART_HANDLED,
     DOMAIN,
     EVENT_TIMER_CANCELLED,
     EVENT_TIMER_CREATED,
@@ -53,6 +56,7 @@ class TimerManager:
         self._unsub_expiry: dict[str, CALLBACK_TYPE] = {}
         self._unsub_started: CALLBACK_TYPE | None = None
         self._ready = False
+        self._stopped = False
 
     @property
     def ready(self) -> bool:
@@ -98,7 +102,40 @@ class TimerManager:
         parsed = dt_util.parse_datetime(value)
         if parsed is None:
             return None
-        return dt_util.as_utc(parsed)
+        try:
+            return dt_util.as_utc(parsed)
+        except OverflowError:
+            return None
+
+    @staticmethod
+    def _add_seconds(start: datetime, seconds: float) -> datetime:
+        """Add seconds to a datetime, raising a validation error on overflow."""
+        try:
+            return start + timedelta(seconds=seconds)
+        except OverflowError as err:
+            raise ServiceValidationError(
+                f"Duration of {seconds} seconds is too long",
+                translation_domain=DOMAIN,
+                translation_key="duration_too_long",
+                translation_placeholders={"duration": str(seconds)},
+            ) from err
+
+    @staticmethod
+    def _validate_storable(name: str, timer: dict[str, Any]) -> None:
+        """Reject a timer that cannot be saved.
+
+        All timers share one storage file, so a single value that cannot be
+        serialized would prevent every timer from being persisted.
+        """
+        try:
+            json_bytes({name: timer})
+        except (TypeError, ValueError) as err:
+            raise ServiceValidationError(
+                f"Timer '{name}' contains data that cannot be saved: {err}",
+                translation_domain=DOMAIN,
+                translation_key="not_storable",
+                translation_placeholders={"name": name, "error": str(err)},
+            ) from err
 
     def _raise_not_found(self, name: str) -> None:
         """Raise a validation error for an unknown timer."""
@@ -122,25 +159,36 @@ class TimerManager:
             _LOGGER.debug("Loaded %d timer(s) from storage", len(self._timers))
 
         # Only timers restored from storage are subject to restart behavior;
-        # timers created before startup completes must not be affected.
-        restored_names = set(self._timers)
+        # timers created before startup completes must not be affected. Keep the
+        # timer objects, not just names, so a replacement is recognised as new.
+        restored = dict(self._timers)
 
         if self.hass.is_running:
-            self._async_start(restored_names)
+            self._async_start(restored)
         else:
             # Restart-behavior actions may call services on integrations that
             # are still loading during setup, so wait for HA to fully start.
             async def _async_on_started(event) -> None:
                 self._unsub_started = None
-                self._async_start(restored_names)
+                # Automations attach their triggers on this same event. Yield so
+                # they are listening before any expired events are fired.
+                await asyncio.sleep(0)
+                if not self._stopped:
+                    self._async_start(restored)
 
             self._unsub_started = self.hass.bus.async_listen_once(
                 EVENT_HOMEASSISTANT_STARTED, _async_on_started
             )
 
-    def _async_start(self, restored_names: set[str]) -> None:
+    def _async_start(self, restored: dict[str, dict[str, Any]]) -> None:
         """Process restart behavior, schedule timers, and mark ready."""
-        self._handle_restart_behavior(restored_names)
+        # Reloading the config entry is not a restart: 'execute' timers that are
+        # still running must not be cut short by it.
+        domain_data = self.hass.data.setdefault(DOMAIN, {})
+        restarted = not domain_data.get(DATA_RESTART_HANDLED, False)
+        domain_data[DATA_RESTART_HANDLED] = True
+
+        to_execute = self._process_restored_timers(restored, restarted)
 
         for name in self._timers:
             if name not in self._unsub_expiry:
@@ -150,16 +198,28 @@ class TimerManager:
         self._notify_update()
         _LOGGER.info("Timer manager ready with %d timer(s)", len(self._timers))
 
-    def _handle_restart_behavior(self, restored_names: set[str]) -> None:
-        """Handle restored timers based on their restart behavior."""
+        # Execute last so a timer re-created with the same name during
+        # execution is not clobbered by the cleanup above.
+        for name, timer in to_execute:
+            self._fire_expired(name, timer)
+            self.hass.async_create_task(self._execute_timer_actions(timer))
+
+    def _process_restored_timers(
+        self, restored: dict[str, dict[str, Any]], restarted: bool
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """Clean up restored timers and return those to execute, in expiry order.
+
+        `restarted` is False when the config entry was merely reloaded, in which
+        case only timers that have really expired are due.
+        """
         timers_to_remove: list[str] = []
-        timers_to_execute: list[dict[str, Any]] = []
+        timers_to_execute: list[tuple[datetime, str, dict[str, Any]]] = []
         changed = False
         now = dt_util.utcnow()
 
-        for name in restored_names:
-            timer = self._timers.get(name)
-            if timer is None:
+        for name, timer in restored.items():
+            if self._timers.get(name) is not timer:
+                # Cancelled or replaced before startup completed
                 continue
 
             try:
@@ -184,18 +244,20 @@ class TimerManager:
 
                     is_expired = expiry <= now
 
-                    if restart_behavior == RESTART_EXECUTE:
+                    if restart_behavior == RESTART_EXECUTE and (
+                        restarted or is_expired
+                    ):
                         _LOGGER.info(
                             "Executing timer '%s' due to restart behavior", name
                         )
                         timers_to_remove.append(name)
-                        timers_to_execute.append(timer)
+                        timers_to_execute.append((expiry, name, timer))
                     elif is_expired:
                         if restart_behavior == RESTART_RESUME:
                             _LOGGER.info(
                                 "Executing expired timer '%s' (resume behavior)", name
                             )
-                            timers_to_execute.append(timer)
+                            timers_to_execute.append((expiry, name, timer))
                         else:
                             _LOGGER.info("Skipping expired timer '%s'", name)
                         timers_to_remove.append(name)
@@ -222,6 +284,7 @@ class TimerManager:
 
         for name in timers_to_remove:
             self._timers.pop(name, None)
+            self._unschedule_timer(name)
 
         if timers_to_remove or changed:
             self._schedule_save()
@@ -232,13 +295,12 @@ class TimerManager:
                 len(timers_to_remove),
             )
 
-        # Execute after removal so a timer re-created with the same name
-        # during execution is not clobbered by this cleanup.
-        for timer in timers_to_execute:
-            self.hass.async_create_task(self._execute_timer_actions(timer))
+        timers_to_execute.sort(key=lambda item: item[0])
+        return [(name, timer) for _, name, timer in timers_to_execute]
 
     async def async_stop(self) -> None:
         """Stop the timer manager and persist state."""
+        self._stopped = True
         if self._unsub_started:
             self._unsub_started()
             self._unsub_started = None
@@ -250,6 +312,10 @@ class TimerManager:
         self._ready = False
         await self._store.async_save({"timers": self._timers})
         _LOGGER.info("Timer manager stopped")
+
+    async def async_remove_storage(self) -> None:
+        """Delete all persisted timers."""
+        await self._store.async_remove()
 
     # ------------------------------------------------------------------
     # Persistence and notifications
@@ -305,22 +371,34 @@ class TimerManager:
         self._notify_update()
 
         _LOGGER.info("Timer '%s' expired", name)
-        self.hass.bus.async_fire(
-            EVENT_TIMER_EXPIRED, {"name": name, "groups": timer.get("groups", [])}
-        )
+        self._fire_expired(name, timer)
 
         await self._execute_timer_actions(timer)
+
+    def _fire_expired(self, name: str, timer: dict[str, Any]) -> None:
+        """Fire the expired lifecycle event for a timer."""
+        self.hass.bus.async_fire(
+            EVENT_TIMER_EXPIRED,
+            {"name": name, "groups": timer.get("groups", [])},
+            context=self._timer_context(timer),
+        )
 
     # ------------------------------------------------------------------
     # Action execution
     # ------------------------------------------------------------------
 
     async def _execute_timer_actions(self, timer: dict[str, Any]) -> None:
-        """Execute timer actions."""
-        actions = timer.get("actions", [])
+        """Execute timer actions in order, stopping if one fails.
 
-        for action in actions:
+        An action with `continue_on_error: true` does not stop the sequence.
+        """
+        context = self._timer_context(timer)
+
+        for action in timer.get("actions", []):
             try:
+                if action.get("enabled", True) is False:
+                    continue
+
                 # Support both modern 'action' field and legacy 'action_type' field
                 action_type = action.get("action_type")
 
@@ -339,16 +417,29 @@ class TimerManager:
                         continue
 
                 if action_type == ACTION_EVENT:
-                    await self._execute_event_action(action)
+                    await self._execute_event_action(action, context)
                 elif action_type == ACTION_SERVICE:
-                    await self._execute_service_action(action)
+                    await self._execute_service_action(action, context)
                 else:
                     _LOGGER.warning("Unknown action type: %s", action_type)
 
             except Exception:
                 _LOGGER.exception("Error executing action %s", action)
+                if not action.get("continue_on_error", False):
+                    return
 
-    async def _execute_event_action(self, action: dict[str, Any]) -> None:
+    @staticmethod
+    def _timer_context(timer: dict[str, Any]) -> Context:
+        """Return a context attributing work to the timer's creator.
+
+        Without this, actions would run as the system and bypass the
+        permission checks that apply to the user who created the timer.
+        """
+        return Context(user_id=timer.get("user_id"), parent_id=timer.get("context_id"))
+
+    async def _execute_event_action(
+        self, action: dict[str, Any], context: Context
+    ) -> None:
         """Execute an event action."""
         event = action.get("event")
         event_data = action.get("event_data", {})
@@ -356,10 +447,12 @@ class TimerManager:
         # Render templates at execution time
         event_data = self._render_templates(event_data)
 
-        self.hass.bus.async_fire(event, event_data)
+        self.hass.bus.async_fire(event, event_data, context=context)
         _LOGGER.debug("Fired event '%s' with data: %s", event, event_data)
 
-    async def _execute_service_action(self, action: dict[str, Any]) -> None:
+    async def _execute_service_action(
+        self, action: dict[str, Any], context: Context
+    ) -> None:
         """Execute a service action."""
         # Support both modern 'action' field and legacy 'service' field
         service = action.get("action") or action.get("service")
@@ -385,7 +478,12 @@ class TimerManager:
             return
 
         await self.hass.services.async_call(
-            domain, service_name, service_data, target=target
+            domain,
+            service_name,
+            service_data,
+            blocking=True,
+            context=context,
+            target=target,
         )
         _LOGGER.debug("Called service '%s' with data: %s", service, service_data)
 
@@ -395,7 +493,9 @@ class TimerManager:
             return {key: self._render_templates(value) for key, value in data.items()}
         if isinstance(data, list):
             return [self._render_templates(item) for item in data]
-        if isinstance(data, str):
+        # Plain strings must be left alone: rendering converts the result to a
+        # native type, turning e.g. "+447700900123" into a number.
+        if isinstance(data, str) and template.is_template_string(data):
             try:
                 tpl = template.Template(data, self.hass)
                 return tpl.async_render()
@@ -415,6 +515,7 @@ class TimerManager:
         actions: list[dict[str, Any]] | dict[str, Any],
         restart_behavior: str = RESTART_RESUME,
         groups: list[str] | None = None,
+        context: Context | None = None,
     ) -> str:
         """Create a new timer and return its name."""
         if groups is None:
@@ -428,14 +529,10 @@ class TimerManager:
         if not name:
             name = str(uuid.uuid4())
 
-        if name in self._timers:
-            _LOGGER.warning("Timer '%s' already exists, replacing", name)
-            self._unschedule_timer(name)
-
         now = dt_util.utcnow()
-        expiry = now + timedelta(seconds=duration)
+        expiry = self._add_seconds(now, duration)
 
-        self._timers[name] = {
+        timer = {
             "state": STATE_ACTIVE,
             "expiry": expiry.isoformat(),
             "duration": duration,
@@ -443,15 +540,28 @@ class TimerManager:
             "actions": actions,
             "restart_behavior": restart_behavior,
             "groups": groups,
+            "user_id": context.user_id if context else None,
+            "context_id": context.id if context else None,
         }
 
+        # Validate before touching any existing timer with this name, so a
+        # rejected call leaves it running.
+        self._validate_storable(name, timer)
+
+        replaced = self._timers.pop(name, None)
+        self._timers[name] = timer
         self._schedule_timer(name)
         self._schedule_save()
         self._notify_update()
 
+        if replaced is not None:
+            _LOGGER.debug("Replaced existing timer '%s'", name)
+            self._fire_cancelled(name, replaced, replaced=True)
+
         self.hass.bus.async_fire(
             EVENT_TIMER_CREATED,
             {"name": name, "expiry": expiry.isoformat(), "groups": groups},
+            context=context,
         )
 
         _LOGGER.info("Created timer '%s' with duration %s seconds", name, duration)
@@ -504,7 +614,7 @@ class TimerManager:
 
         # Calculate new expiry from remaining duration
         remaining = timer.get("remaining_duration", 0)
-        expiry = dt_util.utcnow() + timedelta(seconds=remaining)
+        expiry = self._add_seconds(dt_util.utcnow(), remaining)
 
         timer["state"] = STATE_ACTIVE
         timer["expiry"] = expiry.isoformat()
@@ -532,12 +642,19 @@ class TimerManager:
 
         self._unschedule_timer(name)
 
-        self.hass.bus.async_fire(
-            EVENT_TIMER_CANCELLED, {"name": name, "groups": timer.get("groups", [])}
-        )
+        self._fire_cancelled(name, timer, replaced=False)
 
         _LOGGER.info("Cancelled timer '%s'", name)
         return True
+
+    def _fire_cancelled(
+        self, name: str, timer: dict[str, Any], *, replaced: bool
+    ) -> None:
+        """Fire the cancelled lifecycle event for a timer."""
+        self.hass.bus.async_fire(
+            EVENT_TIMER_CANCELLED,
+            {"name": name, "groups": timer.get("groups", []), "replaced": replaced},
+        )
 
     async def cancel_timer(self, name: str) -> None:
         """Cancel a timer.
@@ -589,8 +706,8 @@ class TimerManager:
                 )
                 return False
 
-            timer["expiry"] = (
-                current_expiry + timedelta(seconds=add_duration)
+            timer["expiry"] = self._add_seconds(
+                current_expiry, add_duration
             ).isoformat()
             _LOGGER.info("Extended timer '%s' by %s seconds", name, add_duration)
 
@@ -668,15 +785,17 @@ class TimerManager:
     ) -> int:
         """Extend all active timers in a group. Return the number extended."""
         count = 0
-        for name in self._group_members(group):
-            if self._timers[name]["state"] != STATE_ACTIVE:
-                continue
-            if self._extend_timer(name, add_duration, new_expiry):
-                count += 1
-
-        if count:
-            self._schedule_save()
-            self._notify_update()
+        try:
+            for name in self._group_members(group):
+                if self._timers[name]["state"] != STATE_ACTIVE:
+                    continue
+                if self._extend_timer(name, add_duration, new_expiry):
+                    count += 1
+        finally:
+            # Members changed before a failure still need saving
+            if count:
+                self._schedule_save()
+                self._notify_update()
 
         _LOGGER.info("Extended %d timer(s) in group '%s'", count, group)
         return count

@@ -1,5 +1,31 @@
 # Changelog
 
+## 2.1.0
+
+### Security
+
+- Timer actions now run with the permissions of the user who created the timer. Previously they ran as the system, letting non-admin users call admin-only services. Timers stored by earlier versions have no recorded creator and still run as before.
+
+### Changed behavior
+
+- Actions are validated when the timer is created. Unsupported actions (such as `delay`), unknown keys and empty action lists are now rejected; previously they were accepted and ignored.
+- Actions run in order, each finishing before the next starts. A failing action stops the rest unless it sets `continue_on_error: true`.
+- `pause`, `resume`, `cancel` and `extend` reject calls with both `name` and `group`, and `extend` rejects both `add_duration` and `new_expiry`; previously one was silently ignored.
+- Replacing a timer fires `dynamic_timers.cancelled`. The event has a new `replaced` field to tell this apart from a cancellation.
+- Timers whose actions run at restart now fire `dynamic_timers.expired`.
+
+### Fixed
+
+- Plain strings that look like numbers, booleans or lists (phone numbers, PINs, versions) are no longer converted to other types.
+- `enabled: false` on an action is respected.
+- Reloading the integration no longer immediately runs `execute` timers.
+- Removing the integration deletes its stored timers, so they no longer run if it is added again.
+- A timer replaced during startup is no longer mistaken for the restored one.
+- Timers missed during a restart run in the order they were due.
+- Values that cannot be saved are rejected instead of preventing all timers from being saved.
+- Empty names and out-of-range durations give a clear validation error, and a rejected `create` leaves an existing timer with that name running.
+- README: corrected the motion light example, template timing advice and sensor description.
+
 ## 2.0.0
 
 ### Breaking changes
