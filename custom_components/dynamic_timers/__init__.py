@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
@@ -26,10 +27,26 @@ PLATFORMS = [Platform.BINARY_SENSOR, Platform.SENSOR]
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
+
+def _duration(value: Any) -> float:
+    """Validate a duration of at least one second and return it in seconds.
+
+    Accepts everything Home Assistant does elsewhere: a number of seconds,
+    "HH:MM:SS", or a mapping such as {"minutes": 5}.
+    """
+    try:
+        seconds = cv.time_period(value).total_seconds()
+    except OverflowError as err:
+        raise vol.Invalid("duration is too long") from err
+    if seconds < 1:
+        raise vol.Invalid("duration must be at least 1 second")
+    return seconds
+
+
 SERVICE_CREATE_SCHEMA = vol.Schema(
     {
         vol.Optional("name"): cv.string,
-        vol.Required("duration"): vol.All(vol.Coerce(float), vol.Range(min=1)),
+        vol.Required("duration"): _duration,
         # Validated in full by the manager
         vol.Required("actions"): vol.All(cv.ensure_list, vol.Length(min=1)),
         vol.Optional("restart_behavior", default=RESTART_RESUME): vol.In(
@@ -57,7 +74,7 @@ SERVICE_EXTEND_SCHEMA = vol.All(
         {
             vol.Optional("name"): NON_EMPTY_STRING,
             vol.Optional("group"): NON_EMPTY_STRING,
-            vol.Optional("add_duration"): vol.All(vol.Coerce(float), vol.Range(min=1)),
+            vol.Optional("add_duration"): _duration,
             vol.Optional("new_expiry"): cv.string,
         }
     ),
@@ -65,6 +82,16 @@ SERVICE_EXTEND_SCHEMA = vol.All(
     cv.has_at_most_one_key("name", "group"),
     cv.has_at_least_one_key("add_duration", "new_expiry"),
     cv.has_at_most_one_key("add_duration", "new_expiry"),
+)
+
+SERVICE_LIST_SCHEMA = vol.All(
+    vol.Schema(
+        {
+            vol.Optional("name"): NON_EMPTY_STRING,
+            vol.Optional("group"): NON_EMPTY_STRING,
+        }
+    ),
+    cv.has_at_most_one_key("name", "group"),
 )
 
 
@@ -150,25 +177,25 @@ def _register_services(hass: HomeAssistant) -> None:
         """Handle the pause timer service call."""
         manager = _get_manager(hass)
         if name := call.data.get("name"):
-            await manager.pause_timer(name)
+            await manager.pause_timer(name, call.context)
         else:
-            await manager.pause_group(call.data["group"])
+            await manager.pause_group(call.data["group"], call.context)
 
     async def handle_resume(call: ServiceCall) -> None:
         """Handle the resume timer service call."""
         manager = _get_manager(hass)
         if name := call.data.get("name"):
-            await manager.resume_timer(name)
+            await manager.resume_timer(name, call.context)
         else:
-            await manager.resume_group(call.data["group"])
+            await manager.resume_group(call.data["group"], call.context)
 
     async def handle_cancel(call: ServiceCall) -> None:
         """Handle the cancel timer service call."""
         manager = _get_manager(hass)
         if name := call.data.get("name"):
-            await manager.cancel_timer(name)
+            await manager.cancel_timer(name, call.context)
         else:
-            await manager.cancel_group(call.data["group"])
+            await manager.cancel_group(call.data["group"], call.context)
 
     async def handle_extend(call: ServiceCall) -> None:
         """Handle the extend timer service call."""
@@ -177,9 +204,19 @@ def _register_services(hass: HomeAssistant) -> None:
         new_expiry = call.data.get("new_expiry")
 
         if name := call.data.get("name"):
-            await manager.extend_timer(name, add_duration, new_expiry)
+            await manager.extend_timer(name, add_duration, new_expiry, call.context)
         else:
-            await manager.extend_group(call.data["group"], add_duration, new_expiry)
+            await manager.extend_group(
+                call.data["group"], add_duration, new_expiry, call.context
+            )
+
+    async def handle_list(call: ServiceCall) -> ServiceResponse:
+        """Handle the list timers service call."""
+        manager = _get_manager(hass)
+        timers = await manager.list_timers(
+            call.data.get("name"), call.data.get("group"), call.context
+        )
+        return {"timers": timers}
 
     hass.services.async_register(
         DOMAIN,
@@ -199,4 +236,11 @@ def _register_services(hass: HomeAssistant) -> None:
     )
     hass.services.async_register(
         DOMAIN, "extend", handle_extend, schema=SERVICE_EXTEND_SCHEMA
+    )
+    hass.services.async_register(
+        DOMAIN,
+        "list",
+        handle_list,
+        schema=SERVICE_LIST_SCHEMA,
+        supports_response=SupportsResponse.ONLY,
     )

@@ -17,10 +17,16 @@
 
 - Timer actions now run on Home Assistant's own script engine, adding `delay`, `choose`, `if`, `repeat`, `parallel`, conditions, `wait_template`, device actions, response variables and templated action names.
 - The visual action editor is available for `actions` in the UI.
+- `duration` and `add_duration` accept `"HH:MM:SS"` and mappings such as `{minutes: 5}` as well as seconds, with a duration picker in the UI.
+- `dynamic_timers.paused`, `dynamic_timers.resumed` and `dynamic_timers.extended` events.
+- `sensor.dynamic_timers_next_expiry` shows when the next timer expires.
+- `dynamic_timers.list` returns timer details, optionally filtered by name or group.
 
 ### Changed behavior
 
 - Requires Home Assistant 2024.8 or later.
+- `sensor.dynamic_timers` no longer exposes timer actions in its attributes, as they may contain codes and every user can read them. Use `dynamic_timers.list` instead.
+- Lifecycle events fire after the sensors have updated and carry the context of the caller.
 - Actions are validated when the timer is created. Invalid actions, unknown keys and empty action lists are rejected; previously they were accepted and ignored.
 - Actions run in order, each finishing before the next starts. A failing action stops the rest unless it sets `continue_on_error: true`.
 - An action whose template fails to render is no longer run with the raw template text.

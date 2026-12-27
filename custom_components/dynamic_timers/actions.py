@@ -94,17 +94,19 @@ def _iter_step_types(sequence: list[dict[str, Any]]) -> Iterator[str]:
             yield from _iter_step_types(nested_sequence)
 
 
+async def async_is_trusted(hass: HomeAssistant, user_id: str | None) -> bool:
+    """Return if a caller is an administrator or has no user (automations)."""
+    if user_id is None:
+        return True
+    user = await hass.auth.async_get_user(user_id)
+    return user is not None and user.is_admin
+
+
 async def async_check_permission(
     hass: HomeAssistant, sequence: list[dict[str, Any]], user_id: str | None
 ) -> None:
-    """Reject steps that only administrators may use.
-
-    Calls without a user (from automations) are trusted.
-    """
-    if user_id is None:
-        return
-    user = await hass.auth.async_get_user(user_id)
-    if user is not None and user.is_admin:
+    """Reject steps that only administrators may use."""
+    if await async_is_trusted(hass, user_id):
         return
     for step_type in _iter_step_types(sequence):
         if step_type not in _NON_ADMIN_STEPS:

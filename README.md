@@ -8,11 +8,11 @@ A Home Assistant custom integration that creates fully programmable, persistent 
 - **Exact Scheduling**: Each timer fires at its precise expiry moment — no polling
 - **Persistent Storage**: Timers survive Home Assistant restarts with configurable behavior
 - **Full Script Syntax**: Run anything a Home Assistant script can, including delays, conditions and `choose`
-- **Lifecycle Events**: `dynamic_timers.created`, `.expired`, and `.cancelled` events for automations
+- **Lifecycle Events**: `created`, `paused`, `resumed`, `extended`, `cancelled` and `expired` events for automations
 - **Timer Management**: Pause, resume, cancel, and extend timers on the fly
 - **Group Operations**: Organize timers into groups for batch control
 - **Template Support**: Use Home Assistant templates in action data
-- **Real-time Monitoring**: Sensor entity shows all timers with expiry times
+- **Real-time Monitoring**: Sensors show all timers and when the next one expires
 
 ## Installation
 
@@ -42,9 +42,10 @@ Requires Home Assistant 2024.8 or later.
 
 ### Entities
 
-The integration creates two entities:
+The integration creates three entities:
 
 - **`sensor.dynamic_timers`**: Shows the number of timers (active and paused) with full timer details in attributes
+- **`sensor.dynamic_timers_next_expiry`**: When the next active timer expires, with its name in the `timer` attribute (`unknown` if there is none)
 - **`binary_sensor.dynamic_timers_ready`**: Shows when the system is ready after restart
 
 ### Services
@@ -58,7 +59,7 @@ Create a new timer that executes actions when it expires.
 | Parameter | Required | Description | Example |
 |-----------|----------|-------------|---------|
 | `name` | No | Unique timer name (auto-generated if omitted) | `living_room_light` |
-| `duration` | Yes | Duration in seconds (minimum 1) | `300` |
+| `duration` | Yes | Time until expiry, at least 1 second (see [Durations](#durations)) | `"00:05:00"` |
 | `actions` | Yes | Script syntax: a single action or a list | See examples below |
 | `restart_behavior` | No | What to do on HA restart: `resume`, `skip`, or `execute` (default: `resume`) | `resume` |
 | `groups` | No | List of group names for batch operations | `["lights", "safety"]` |
@@ -153,6 +154,19 @@ data:
     - event: safety_timer_completed
 ```
 
+#### Durations
+
+`duration` and `add_duration` accept the same formats as the rest of Home Assistant:
+
+| Format | Example | Meaning |
+|--------|---------|---------|
+| Seconds | `300` | 5 minutes |
+| `"HH:MM:SS"` | `"00:05:00"` | 5 minutes |
+| `"HH:MM"` | `"01:30"` | 1 hour 30 minutes |
+| Mapping of `days`, `hours`, `minutes`, `seconds` | `{minutes: 5}` | 5 minutes |
+
+Always quote the colon formats: YAML reads an unquoted `10:30` as the number 630, which would be 630 seconds.
+
 #### `dynamic_timers.pause`
 
 Pause an active timer or all timers in a group.
@@ -225,6 +239,22 @@ data:
   add_duration: 600
 ```
 
+#### `dynamic_timers.list`
+
+Return the details of all timers, or only those matching a `name` or `group`. No match returns an empty list, so it can also be used to check whether a timer exists.
+
+```yaml
+- action: dynamic_timers.list
+  data:
+    group: lights
+  response_variable: result
+- action: notify.mobile_app
+  data:
+    message: "{{ result.timers | count }} light timer(s) running"
+```
+
+Each timer has `name`, `state`, `groups`, `restart_behavior`, `duration`, `created_at`, `remaining` (seconds) and, when active, `expiry`. `actions` is included only for administrators and automations, because it may contain codes or other private data.
+
 ### Error handling
 
 `pause`, `resume`, and `extend` raise a validation error (visible in automation traces and the UI) if the named timer doesn't exist, and `extend` errors if the timer is paused — so typos surface instead of silently doing nothing. `cancel` is intentionally idempotent. Provide either `name` or `group`, not both; likewise `add_duration` or `new_expiry`. Group operations skip members that aren't in a compatible state.
@@ -236,8 +266,13 @@ The integration fires these events on the Home Assistant event bus, so you can t
 | Event | When | Data |
 |-------|------|------|
 | `dynamic_timers.created` | A timer is created | `name`, `expiry`, `groups` |
+| `dynamic_timers.paused` | A timer is paused | `name`, `groups`, `remaining` (seconds) |
+| `dynamic_timers.resumed` | A timer is resumed | `name`, `groups`, `expiry` |
+| `dynamic_timers.extended` | A timer's expiry is changed, including to an earlier time | `name`, `groups`, `expiry` |
 | `dynamic_timers.expired` | A timer's actions are about to run, including on restart | `name`, `groups` |
 | `dynamic_timers.cancelled` | A timer is cancelled, or replaced by a new timer with the same name | `name`, `groups`, `replaced` |
+
+Events fire after the sensors have updated, once per timer that changed. Group operations fire one event per timer.
 
 `replaced` is `true` when the timer was replaced rather than cancelled. If your automation re-creates cancelled timers, check that it is `false` to avoid a loop. Timers discarded by `restart_behavior: skip` fire no event.
 
@@ -364,7 +399,8 @@ type: entities
 entities:
   - entity: sensor.dynamic_timers
     name: Timers
-    secondary_info: last-changed
+  - entity: sensor.dynamic_timers_next_expiry
+    name: Next Expiry
   - entity: binary_sensor.dynamic_timers_ready
     name: System Ready
 ```
@@ -380,7 +416,6 @@ content: |
   - **Expiry**: {{ timer.expiry if timer.expiry is defined else 'N/A' }}
   - **Groups**: {{ timer.groups | join(', ') if timer.groups else 'None' }}
   - **Restart Behavior**: {{ timer.restart_behavior }}
-  - **Actions**: {{ timer.actions | length }} action(s)
   {% endfor %}
 ```
 
@@ -395,7 +430,8 @@ Each timer in the `sensor.dynamic_timers` attributes includes:
 - `created_at` - ISO timestamp in UTC when the timer was created
 - `groups` - List of groups this timer belongs to
 - `restart_behavior` - What happens on restart (`resume`, `skip`, or `execute`)
-- `actions` - Full list of actions that will be executed
+
+Actions are not included, because every user can read entity attributes. Use [`dynamic_timers.list`](#dynamic_timerslist) to see them.
 
 > The `timers` attribute is excluded from recorder history to keep the database small; it is always available on the live state.
 

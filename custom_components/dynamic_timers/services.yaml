@@ -6,13 +6,11 @@ create:
       selector:
         text:
     duration:
-      example: 300
+      example: "00:05:00"
       required: true
       selector:
-        number:
-          min: 1
-          max: 86400
-          unit_of_measurement: seconds
+        duration:
+          enable_day: true
     actions:
       example: |
         - action: light.turn_off
@@ -94,15 +92,26 @@ extend:
       selector:
         text:
     add_duration:
-      example: 300
+      example: "00:05:00"
       required: false
       selector:
-        number:
-          min: 1
-          max: 86400
-          unit_of_measurement: seconds
+        duration:
+          enable_day: true
     new_expiry:
       example: "2026-07-16T22:30:00"
+      required: false
+      selector:
+        text:
+
+list:
+  fields:
+    name:
+      example: "living_room_light_timer"
+      required: false
+      selector:
+        text:
+    group:
+      example: "lights"
       required: false
       selector:
         text:

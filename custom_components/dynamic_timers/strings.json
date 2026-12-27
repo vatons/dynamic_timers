@@ -47,7 +47,7 @@
                 },
                 "duration": {
                     "name": "Duration",
-                    "description": "Duration in seconds before the timer expires."
+                    "description": "Time until the timer expires. Accepts seconds, HH:MM:SS or a mapping such as minutes: 5."
                 },
                 "actions": {
                     "name": "Actions",
@@ -119,11 +119,25 @@
                 },
                 "add_duration": {
                     "name": "Add duration",
-                    "description": "Positive number of seconds to add to the timer's current expiry. Provide either add_duration or new_expiry."
+                    "description": "Time to add to the timer's current expiry. Accepts the same formats as duration. Provide either add_duration or new_expiry."
                 },
                 "new_expiry": {
                     "name": "New expiry",
                     "description": "New absolute expiry time in ISO 8601 format. Interpreted as local time unless a timezone offset is included. Provide either add_duration or new_expiry."
+                }
+            }
+        },
+        "list": {
+            "name": "List timers",
+            "description": "Returns the details of all timers, or only those matching a name or group.",
+            "fields": {
+                "name": {
+                    "name": "Timer name",
+                    "description": "Only return the timer with this name."
+                },
+                "group": {
+                    "name": "Group name",
+                    "description": "Only return timers in this group."
                 }
             }
         }

@@ -447,7 +447,7 @@ async def test_rejected_create_keeps_existing(
     """Test a rejected create leaves the existing timer running and saved."""
     calls = async_mock_service(hass, "test", "automation")
     await create(hass)
-    with pytest.raises(ServiceValidationError):
+    with pytest.raises((vol.Invalid, ServiceValidationError)):
         await create(hass, **bad)
 
     await advance(hass, freezer, 2)
@@ -469,13 +469,17 @@ async def test_invalid_name_or_group(hass, init_integration, service, target):
 
 @pytest.mark.parametrize(
     "change",
-    [{"add_duration": 1e15}, {"new_expiry": "9999-12-31T23:59:59-05:00"}],
+    [
+        {"add_duration": 1e15},
+        {"add_duration": 1e12},
+        {"new_expiry": "9999-12-31T23:59:59-05:00"},
+    ],
 )
 async def test_extend_out_of_range(hass, init_integration, change):
     """Test an out-of-range extension is a validation error."""
     await create(hass)
     before = get_timers(hass)
-    with pytest.raises(ServiceValidationError):
+    with pytest.raises((vol.Invalid, ServiceValidationError)):
         await hass.services.async_call(
             DOMAIN, "extend", {"name": "t", **change}, blocking=True
         )

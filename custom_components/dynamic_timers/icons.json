@@ -14,6 +14,9 @@
         },
         "extend": {
             "service": "mdi:timer-plus"
+        },
+        "list": {
+            "service": "mdi:format-list-bulleted"
         }
     }
 }

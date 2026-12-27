@@ -18,13 +18,21 @@ from homeassistant.helpers.script import DATA_SCRIPTS, Script, script_stack_cv
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from .actions import async_check_permission, async_compile_actions, to_storable
+from .actions import (
+    async_check_permission,
+    async_compile_actions,
+    async_is_trusted,
+    to_storable,
+)
 from .const import (
     DATA_RESTART_HANDLED,
     DOMAIN,
     EVENT_TIMER_CANCELLED,
     EVENT_TIMER_CREATED,
     EVENT_TIMER_EXPIRED,
+    EVENT_TIMER_EXTENDED,
+    EVENT_TIMER_PAUSED,
+    EVENT_TIMER_RESUMED,
     RESTART_EXECUTE,
     RESTART_RESUME,
     SAVE_DELAY,
@@ -79,7 +87,6 @@ class TimerManager:
             "restart_behavior": timer.get("restart_behavior", RESTART_RESUME),
             "duration": timer.get("duration"),
             "created_at": timer.get("created_at"),
-            "actions": timer.get("actions", []),
         }
 
         if timer["state"] == STATE_ACTIVE and timer.get("expiry"):
@@ -88,6 +95,54 @@ class TimerManager:
             state["paused_duration"] = timer.get("remaining_duration", 0)
 
         return state
+
+    @property
+    def next_expiry(self) -> tuple[str, datetime] | None:
+        """Return the name and expiry of the next timer to expire, if any."""
+        expiries = [
+            (name, expiry)
+            for name, timer in self._timers.items()
+            if timer.get("state") == STATE_ACTIVE
+            and (expiry := self._parse_expiry(timer.get("expiry")))
+        ]
+        return min(expiries, key=lambda item: item[1], default=None)
+
+    async def list_timers(
+        self,
+        name: str | None = None,
+        group: str | None = None,
+        context: Context | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return details of matching timers.
+
+        Actions may hold sensitive data such as lock codes, so they are only
+        included for administrators and automations.
+        """
+        include_actions = await async_is_trusted(
+            self.hass, context.user_id if context else None
+        )
+        result = []
+        for timer_name, timer in self._timers.items():
+            if name is not None and timer_name != name:
+                continue
+            if group is not None and group not in timer.get("groups", []):
+                continue
+            details = self._get_timer_state(timer_name, timer)
+            details.pop("paused_duration", None)
+            details["remaining"] = self._remaining(timer)
+            if include_actions:
+                details["actions"] = timer.get("actions", [])
+            result.append(details)
+        return result
+
+    def _remaining(self, timer: dict[str, Any]) -> float:
+        """Return the seconds left on a timer."""
+        if timer["state"] == STATE_PAUSED:
+            return timer.get("remaining_duration", 0)
+        expiry = self._parse_expiry(timer.get("expiry"))
+        if expiry is None:
+            return 0
+        return max(0, (expiry - dt_util.utcnow()).total_seconds())
 
     @staticmethod
     def _parse_expiry(value: Any) -> datetime | None:
@@ -467,182 +522,178 @@ class TimerManager:
         replaced = self._timers.pop(name, None)
         self._timers[name] = timer
         self._schedule_timer(name)
-        self._schedule_save()
-        self._notify_update()
 
+        events = []
         if replaced is not None:
             _LOGGER.debug("Replaced existing timer '%s'", name)
-            self._fire_cancelled(name, replaced, replaced=True)
-
-        self.hass.bus.async_fire(
-            EVENT_TIMER_CREATED,
-            {"name": name, "expiry": expiry.isoformat(), "groups": groups},
-            context=context,
+            events.append(
+                self._event(EVENT_TIMER_CANCELLED, name, replaced, replaced=True)
+            )
+        events.append(
+            self._event(EVENT_TIMER_CREATED, name, timer, expiry=timer["expiry"])
         )
+        self._commit(events, context)
 
         _LOGGER.info("Created timer '%s' with duration %s seconds", name, duration)
         return name
 
-    def _pause_timer(self, name: str) -> bool:
-        """Pause a timer without saving. Return True if changed."""
-        timer = self._timers[name]
+    def _commit(
+        self,
+        events: list[tuple[str, dict[str, Any]]],
+        context: Context | None,
+    ) -> None:
+        """Save, update entities, then fire events for changed timers.
 
-        if timer["state"] != STATE_ACTIVE:
-            _LOGGER.debug("Timer '%s' is already paused", name)
-            return False
+        Events come last so that automations they trigger see current entities.
+        """
+        if not events:
+            return
+        self._schedule_save()
+        self._notify_update()
+        for event_type, data in events:
+            self.hass.bus.async_fire(event_type, data, context=context)
 
-        self._unschedule_timer(name)
+    @staticmethod
+    def _event(
+        event_type: str, name: str, timer: dict[str, Any], **extra: Any
+    ) -> tuple[str, dict[str, Any]]:
+        """Build a lifecycle event."""
+        return event_type, {"name": name, "groups": timer.get("groups", []), **extra}
 
-        expiry = self._parse_expiry(timer.get("expiry"))
-        if expiry is None:
-            _LOGGER.error(
-                "Timer '%s' has invalid expiry timestamp '%s', pausing with 0 remaining",
-                name,
-                timer.get("expiry"),
+    def _pause(self, names: list[str]) -> list[tuple[str, dict[str, Any]]]:
+        """Pause the active timers among names and return the events to fire."""
+        events = []
+        for name in names:
+            timer = self._timers[name]
+            if timer["state"] != STATE_ACTIVE:
+                _LOGGER.debug("Timer '%s' is already paused", name)
+                continue
+
+            self._unschedule_timer(name)
+            remaining = self._remaining(timer)
+            timer["state"] = STATE_PAUSED
+            timer["remaining_duration"] = remaining
+            timer.pop("expiry", None)
+
+            _LOGGER.info("Paused timer '%s'", name)
+            events.append(
+                self._event(EVENT_TIMER_PAUSED, name, timer, remaining=remaining)
             )
-            remaining = 0.0
-        else:
-            remaining = (expiry - dt_util.utcnow()).total_seconds()
+        return events
 
-        timer["state"] = STATE_PAUSED
-        timer["remaining_duration"] = max(0, remaining)
-        timer.pop("expiry", None)
+    def _resume(self, names: list[str]) -> list[tuple[str, dict[str, Any]]]:
+        """Resume the paused timers among names and return the events to fire."""
+        # Work out every expiry first so an error leaves all timers unchanged
+        now = dt_util.utcnow()
+        expiries = {
+            name: self._add_seconds(now, self._remaining(self._timers[name]))
+            for name in names
+            if self._timers[name]["state"] == STATE_PAUSED
+        }
 
-        _LOGGER.info("Paused timer '%s'", name)
-        return True
+        events = []
+        for name, expiry in expiries.items():
+            timer = self._timers[name]
+            timer["state"] = STATE_ACTIVE
+            timer["expiry"] = expiry.isoformat()
+            timer.pop("remaining_duration", None)
+            self._schedule_timer(name)
 
-    async def pause_timer(self, name: str) -> None:
+            _LOGGER.info("Resumed timer '%s'", name)
+            events.append(
+                self._event(EVENT_TIMER_RESUMED, name, timer, expiry=timer["expiry"])
+            )
+        return events
+
+    def _cancel(self, names: list[str]) -> list[tuple[str, dict[str, Any]]]:
+        """Cancel timers and return the events to fire."""
+        events = []
+        for name in names:
+            timer = self._timers.pop(name)
+            self._unschedule_timer(name)
+            _LOGGER.info("Cancelled timer '%s'", name)
+            events.append(
+                self._event(EVENT_TIMER_CANCELLED, name, timer, replaced=False)
+            )
+        return events
+
+    def _extend(
+        self, names: list[str], add_duration: float | None, new_expiry: str | None
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """Change the expiry of active timers and return the events to fire."""
+        # Work out every expiry first so an error leaves all timers unchanged
+        expiries: dict[str, datetime] = {}
+        for name in names:
+            if new_expiry is not None:
+                expiry = self._parse_expiry(new_expiry)
+                if expiry is None:
+                    raise ServiceValidationError(
+                        f"Invalid new_expiry '{new_expiry}'",
+                        translation_domain=DOMAIN,
+                        translation_key="invalid_expiry",
+                        translation_placeholders={"expiry": new_expiry},
+                    )
+            else:
+                current = self._parse_expiry(self._timers[name].get("expiry"))
+                if current is None:
+                    _LOGGER.error("Timer '%s' has an invalid expiry", name)
+                    continue
+                expiry = self._add_seconds(current, add_duration)
+            expiries[name] = expiry
+
+        events = []
+        for name, expiry in expiries.items():
+            timer = self._timers[name]
+            timer["expiry"] = expiry.isoformat()
+            self._schedule_timer(name)
+
+            _LOGGER.info("Timer '%s' now expires at %s", name, timer["expiry"])
+            events.append(
+                self._event(EVENT_TIMER_EXTENDED, name, timer, expiry=timer["expiry"])
+            )
+        return events
+
+    async def pause_timer(self, name: str, context: Context | None = None) -> None:
         """Pause a timer."""
         if name not in self._timers:
             self._raise_not_found(name)
+        self._commit(self._pause([name]), context)
 
-        if self._pause_timer(name):
-            self._schedule_save()
-            self._notify_update()
-
-    def _resume_timer(self, name: str) -> bool:
-        """Resume a paused timer without saving. Return True if changed."""
-        timer = self._timers[name]
-
-        if timer["state"] != STATE_PAUSED:
-            _LOGGER.debug("Timer '%s' is already active", name)
-            return False
-
-        # Calculate new expiry from remaining duration
-        remaining = timer.get("remaining_duration", 0)
-        expiry = self._add_seconds(dt_util.utcnow(), remaining)
-
-        timer["state"] = STATE_ACTIVE
-        timer["expiry"] = expiry.isoformat()
-        timer.pop("remaining_duration", None)
-
-        self._schedule_timer(name)
-
-        _LOGGER.info("Resumed timer '%s'", name)
-        return True
-
-    async def resume_timer(self, name: str) -> None:
+    async def resume_timer(self, name: str, context: Context | None = None) -> None:
         """Resume a paused timer."""
         if name not in self._timers:
             self._raise_not_found(name)
+        self._commit(self._resume([name]), context)
 
-        if self._resume_timer(name):
-            self._schedule_save()
-            self._notify_update()
-
-    def _cancel_timer(self, name: str) -> bool:
-        """Cancel a timer without saving. Return True if changed."""
-        timer = self._timers.pop(name, None)
-        if timer is None:
-            return False
-
-        self._unschedule_timer(name)
-
-        self._fire_cancelled(name, timer, replaced=False)
-
-        _LOGGER.info("Cancelled timer '%s'", name)
-        return True
-
-    def _fire_cancelled(
-        self, name: str, timer: dict[str, Any], *, replaced: bool
-    ) -> None:
-        """Fire the cancelled lifecycle event for a timer."""
-        self.hass.bus.async_fire(
-            EVENT_TIMER_CANCELLED,
-            {"name": name, "groups": timer.get("groups", []), "replaced": replaced},
-        )
-
-    async def cancel_timer(self, name: str) -> None:
+    async def cancel_timer(self, name: str, context: Context | None = None) -> None:
         """Cancel a timer.
 
         Cancelling is idempotent: cancelling a timer that does not exist is
         not an error, so automations can safely cancel-and-recreate.
         """
-        if self._cancel_timer(name):
-            self._schedule_save()
-            self._notify_update()
-        else:
+        if name not in self._timers:
             _LOGGER.debug("Timer '%s' not found, nothing to cancel", name)
-
-    def _extend_timer(
-        self,
-        name: str,
-        add_duration: float | None = None,
-        new_expiry: str | None = None,
-    ) -> bool:
-        """Extend a timer without saving. Return True if changed."""
-        timer = self._timers[name]
-
-        if timer["state"] != STATE_ACTIVE:
-            raise ServiceValidationError(
-                f"Timer '{name}' is not active and cannot be extended",
-                translation_domain=DOMAIN,
-                translation_key="timer_not_active",
-                translation_placeholders={"name": name},
-            )
-
-        if new_expiry:
-            new_expiry_dt = self._parse_expiry(new_expiry)
-            if new_expiry_dt is None:
-                raise ServiceValidationError(
-                    f"Invalid new_expiry '{new_expiry}'",
-                    translation_domain=DOMAIN,
-                    translation_key="invalid_expiry",
-                    translation_placeholders={"expiry": str(new_expiry)},
-                )
-            timer["expiry"] = new_expiry_dt.isoformat()
-            _LOGGER.info("Set timer '%s' expiry to %s", name, timer["expiry"])
-        else:
-            current_expiry = self._parse_expiry(timer.get("expiry"))
-            if current_expiry is None:
-                _LOGGER.error(
-                    "Timer '%s' has invalid expiry timestamp '%s', cannot extend",
-                    name,
-                    timer.get("expiry"),
-                )
-                return False
-
-            timer["expiry"] = self._add_seconds(
-                current_expiry, add_duration
-            ).isoformat()
-            _LOGGER.info("Extended timer '%s' by %s seconds", name, add_duration)
-
-        self._schedule_timer(name)
-        return True
+            return
+        self._commit(self._cancel([name]), context)
 
     async def extend_timer(
         self,
         name: str,
         add_duration: float | None = None,
         new_expiry: str | None = None,
+        context: Context | None = None,
     ) -> None:
         """Extend a timer."""
         if name not in self._timers:
             self._raise_not_found(name)
-
-        if self._extend_timer(name, add_duration, new_expiry):
-            self._schedule_save()
-            self._notify_update()
+        if self._timers[name]["state"] != STATE_ACTIVE:
+            raise ServiceValidationError(
+                f"Timer '{name}' is not active and cannot be extended",
+                translation_domain=DOMAIN,
+                translation_key="timer_not_active",
+                translation_placeholders={"name": name},
+            )
+        self._commit(self._extend([name], add_duration, new_expiry), context)
 
     # ------------------------------------------------------------------
     # Group operations
@@ -656,62 +707,29 @@ class TimerManager:
             if group in timer.get("groups", [])
         ]
 
-    async def pause_group(self, group: str) -> int:
-        """Pause all timers in a group. Return the number paused."""
-        count = sum(1 for name in self._group_members(group) if self._pause_timer(name))
+    async def pause_group(self, group: str, context: Context | None = None) -> None:
+        """Pause all active timers in a group."""
+        self._commit(self._pause(self._group_members(group)), context)
 
-        if count:
-            self._schedule_save()
-            self._notify_update()
+    async def resume_group(self, group: str, context: Context | None = None) -> None:
+        """Resume all paused timers in a group."""
+        self._commit(self._resume(self._group_members(group)), context)
 
-        _LOGGER.info("Paused %d timer(s) in group '%s'", count, group)
-        return count
-
-    async def resume_group(self, group: str) -> int:
-        """Resume all timers in a group. Return the number resumed."""
-        count = sum(
-            1 for name in self._group_members(group) if self._resume_timer(name)
-        )
-
-        if count:
-            self._schedule_save()
-            self._notify_update()
-
-        _LOGGER.info("Resumed %d timer(s) in group '%s'", count, group)
-        return count
-
-    async def cancel_group(self, group: str) -> int:
-        """Cancel all timers in a group. Return the number cancelled."""
-        count = sum(
-            1 for name in self._group_members(group) if self._cancel_timer(name)
-        )
-
-        if count:
-            self._schedule_save()
-            self._notify_update()
-
-        _LOGGER.info("Cancelled %d timer(s) in group '%s'", count, group)
-        return count
+    async def cancel_group(self, group: str, context: Context | None = None) -> None:
+        """Cancel all timers in a group."""
+        self._commit(self._cancel(self._group_members(group)), context)
 
     async def extend_group(
         self,
         group: str,
         add_duration: float | None = None,
         new_expiry: str | None = None,
-    ) -> int:
-        """Extend all active timers in a group. Return the number extended."""
-        count = 0
-        try:
-            for name in self._group_members(group):
-                if self._timers[name]["state"] != STATE_ACTIVE:
-                    continue
-                if self._extend_timer(name, add_duration, new_expiry):
-                    count += 1
-        finally:
-            # Members changed before a failure still need saving
-            if count:
-                self._schedule_save()
-                self._notify_update()
-
-        _LOGGER.info("Extended %d timer(s) in group '%s'", count, group)
-        return count
+        context: Context | None = None,
+    ) -> None:
+        """Extend all active timers in a group."""
+        active = [
+            name
+            for name in self._group_members(group)
+            if self._timers[name]["state"] == STATE_ACTIVE
+        ]
+        self._commit(self._extend(active, add_duration, new_expiry), context)
