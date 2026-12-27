@@ -66,10 +66,10 @@ Create a new timer that executes actions when it expires.
 
 Creating a timer with a name that is already in use replaces the existing timer.
 
-**Actions** use the same syntax as Home Assistant scripts and automations, so everything they support works here: `delay`, `choose`, `if`, `repeat`, `parallel`, conditions, `wait_template`, response variables, `enabled` and so on. In the UI you can build them with the visual action editor. Invalid actions are rejected when the timer is created.
+**Actions** use the same syntax as Home Assistant scripts and automations, so everything they support works here: `delay`, `choose`, `if`, `repeat`, `parallel`, conditions, `wait_template`, response variables, `enabled` and so on. In the UI you can build them with the visual action editor (Home Assistant switches to YAML if they contain a template). Invalid actions are rejected when the timer is created.
 
 - Actions run in order. If one fails, the rest are skipped. As in scripts, `continue_on_error: true` lets the sequence carry on past an ordinary action error, but not past a mistake such as an action that does not exist.
-- Conditions and templates are evaluated when the timer expires. If you create the timer from an automation or script, see [Using Templates in Actions](#using-templates-in-actions).
+- Conditions and templates are evaluated when the timer expires. If you create the timer from an automation, a script or the UI, see [Using Templates in Actions](#using-templates-in-actions).
 - Once a timer has expired it no longer exists, so cancelling or replacing it does not stop actions that are already running.
 - A sequence that is part way through (for example in a `delay`) when Home Assistant restarts or the integration is reloaded is stopped and **not** resumed. For a long wait that must survive a restart, create a [second timer](#cascading-timers) instead of using `delay`.
 
@@ -490,7 +490,7 @@ Templates in action data are **rendered when the timer expires** (at execution t
 
 ### Important: Preventing Home Assistant from Pre-Rendering Templates
 
-In automations and scripts, Home Assistant renders `{{ }}` **before** calling the service, so the timer receives the value from when it was created. To have a template rendered at expiry instead, wrap it in a **raw block**:
+In automations, scripts and Developer Tools, Home Assistant renders `{{ }}` **before** calling the service, so the timer receives the value from when it was created. To have a template rendered at expiry instead, wrap it in a **raw block**:
 
 ```yaml
 service: dynamic_timers.create
